@@ -1,0 +1,5 @@
+node_modules/
+test/e2e/react.js
+test/e2e/shots/
+.clasp.json
+.clasprc.json

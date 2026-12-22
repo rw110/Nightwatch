@@ -1,0 +1,2179 @@
+<script>
+/* Nightwatch — frontend. Plain React.createElement (no build step).
+   Structure: utils → parsing → storage → normalization → reducer →
+   sync engine → actions → components → mount. Pure logic is exported on
+   window.NW for the test harness. */
+(function () {
+'use strict';
+
+var BOOT = (typeof window !== 'undefined' && window.NW_BOOT) || {};
+var EXEC_URL = BOOT.execUrl || '';
+var ML_PER_OZ = 29.5735;
+var DAY_MS = 24 * 60 * 60 * 1000;
+var CACHE_DAYS = 14;
+var TYPES = {
+  feed_nurse: 'Nursed', feed_bottle: 'Bottle', pump: 'Pumped', diaper: 'Diaper', temp: 'Temperature',
+  sleep: 'Sleep', med: 'Medication', vitamin_d: 'Vitamin D',
+  tummy_time: 'Tummy time', bath: 'Bath', note: 'Note'
+};
+
+/* ================================ utils ================================ */
+
+function pad(n, w) {
+  n = String(Math.floor(Math.abs(n)));
+  while (n.length < (w || 2)) n = '0' + n;
+  return n;
+}
+
+function uuid() {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
+    var r = Math.random() * 16 | 0;
+    return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
+  });
+}
+
+/** ISO 8601 with the device's UTC offset, e.g. 2026-07-11T03:40:12-07:00 */
+function toIso(d) {
+  d = d instanceof Date ? d : new Date(d);
+  var off = -d.getTimezoneOffset();
+  var sign = off >= 0 ? '+' : '-';
+  var abs = Math.abs(off);
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
+    'T' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) +
+    sign + pad(abs / 60) + ':' + pad(abs % 60);
+}
+
+function fromIso(s) {
+  if (!s) return NaN;
+  var t = Date.parse(s);
+  return isNaN(t) ? NaN : t;
+}
+
+/** 'YYYY-MM-DD' -> local-midnight Date, or null */
+function parseDateOnly(s) {
+  var m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(s || ''));
+  if (!m) return null;
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+}
+
+function dayStartMs(d) {
+  d = d instanceof Date ? d : new Date(d);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+
+function fmtAgo(ms) {
+  if (!(ms >= 0)) return 'now';
+  var s = Math.floor(ms / 1000);
+  if (s < 45) return 'now';
+  var m = Math.floor(s / 60);
+  if (m < 60) return m + 'm';
+  var h = Math.floor(m / 60);
+  if (h < 24) return h + 'h ' + (m % 60) + 'm';
+  var d = Math.floor(h / 24);
+  return d + 'd ' + (h % 24) + 'h';
+}
+
+function fmtDur(ms) {
+  if (!(ms >= 0)) ms = 0;
+  var m = Math.round(ms / 60000);
+  if (m < 1) return Math.round(ms / 1000) + 's';
+  if (m < 60) return m + 'm';
+  return Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
+}
+
+function fmtTimer(ms) {
+  if (!(ms >= 0)) ms = 0;
+  var s = Math.floor(ms / 1000);
+  var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return h ? h + ':' + pad(m) + ':' + pad(sec) : m + ':' + pad(sec);
+}
+
+function fmtClock(iso) {
+  var t = fromIso(iso);
+  if (isNaN(t)) return '';
+  var d = new Date(t);
+  var h12 = ((d.getHours() + 11) % 12) + 1;
+  return h12 + ':' + pad(d.getMinutes()) + (d.getHours() < 12 ? 'a' : 'p');
+}
+
+function fmtWhen(iso, nowMs) {
+  var t = fromIso(iso);
+  if (isNaN(t)) return '';
+  var today = dayStartMs(nowMs);
+  if (t >= today) return fmtClock(iso);
+  if (t >= today - DAY_MS) return 'Yest ' + fmtClock(iso);
+  var d = new Date(t);
+  return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + fmtClock(iso);
+}
+
+/** Chronological + corrected age in whole days. usingCorrected only when born early. */
+function computeAges(dobStr, dueStr, nowDate) {
+  var dob = parseDateOnly(dobStr);
+  if (!dob) return null;
+  var today = dayStartMs(nowDate || new Date());
+  var chrono = Math.round((today - dob.getTime()) / DAY_MS);
+  var due = parseDateOnly(dueStr);
+  var prematurity = due ? Math.round((due.getTime() - dob.getTime()) / DAY_MS) : 0;
+  var usingCorrected = prematurity > 0;
+  var corrected = chrono - Math.max(0, prematurity);
+  return {
+    chrono: chrono,
+    corrected: corrected,
+    usingCorrected: usingCorrected,
+    matchAge: usingCorrected ? corrected : chrono
+  };
+}
+
+function mlToOz(ml) { return Math.round((ml / ML_PER_OZ) * 4) / 4; }
+
+/** Quick amounts sized to age. Convenience only, not a feeding recommendation. */
+function volPresets(ageDays, settings) {
+  var oz = (settings.volumeUnit || 'ml') === 'oz';
+  var tier = ageDays === null || ageDays === undefined ? 2 : ageDays < 3 ? 0 : ageDays < 7 ? 1 : ageDays < 30 ? 2 : 3;
+  if (oz) return [[0.25, 0.5, 0.75, 1], [0.5, 1, 1.5, 2], [1, 2, 3, 4], [2, 3, 4, 5]][tier]
+    .map(function (o) { return Math.round(o * ML_PER_OZ); });
+  return [[5, 10, 15, 30], [15, 30, 45, 60], [30, 60, 90, 120], [60, 90, 120, 150]][tier];
+}
+
+var FEVER_C = 38;
+function isFever(c) { return c !== null && Math.round(c * 100) / 100 >= FEVER_C; }
+function fmtTemp(c, settings) {
+  if (c === null || c === undefined || isNaN(c)) return '';
+  return (settings.tempUnit || 'F') === 'F' ? (c * 9 / 5 + 32).toFixed(1) + '°F' : c.toFixed(1) + '°C';
+}
+/** Returns °C, or null when the number can't be a body temperature in that unit. */
+function tempInputToC(v, settings) {
+  var n = parseFloat(v);
+  if (isNaN(n)) return null;
+  var c = (settings.tempUnit || 'F') === 'F' ? (n - 32) * 5 / 9 : n;
+  return c >= 30 && c <= 43 ? Math.round(c * 1000) / 1000 : null;
+}
+
+function fmtVol(ml, settings) {
+  if (ml === null || ml === undefined || isNaN(ml)) return '';
+  if ((settings.volumeUnit || 'ml') === 'oz') {
+    return mlToOz(ml) + ' oz';
+  }
+  return Math.round(ml) + ' ml';
+}
+
+function volInputToMl(v, settings) {
+  var n = parseFloat(v);
+  if (isNaN(n) || n <= 0) return null;
+  return (settings.volumeUnit || 'ml') === 'oz' ? Math.round(n * ML_PER_OZ) : Math.round(n);
+}
+
+function isoToInput(iso) {
+  var t = fromIso(iso);
+  if (isNaN(t)) return '';
+  var d = new Date(t);
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
+    'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+
+function inputToIso(v) {
+  var m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(String(v || ''));
+  if (!m) return '';
+  return toIso(new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]));
+}
+
+function hmToMins(hm) {
+  var m = /^(\d{1,2}):(\d{2})$/.exec(String(hm || ''));
+  if (!m) return null;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+function inNightWindow(d, start, end) {
+  var mins = d.getHours() * 60 + d.getMinutes();
+  var s = hmToMins(start), e = hmToMins(end);
+  if (s === null || e === null) return false;
+  return s <= e ? (mins >= s && mins < e) : (mins >= s || mins < e);
+}
+
+function computeThemeDark(settings, d) {
+  var t = (settings && settings.theme) || 'auto';
+  if (t === 'dark') return true;
+  if (t === 'light') return false;
+  return inNightWindow(d, (settings && settings.nightStart) || '21:00',
+    (settings && settings.nightEnd) || '07:00');
+}
+
+/* ========================= mini markdown (guide) ======================== */
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function inlineMd(s) {
+  return s
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*([^*]+)\*/g, '<em>$1</em>');
+}
+
+/** Paragraphs, ## headings, - lists, **bold**, *em*, `code`. Input is escaped first. */
+function mdToHtml(md) {
+  var lines = escapeHtml(md || '').split(/\r?\n/);
+  var out = [], para = [], list = [];
+  function flushPara() {
+    if (para.length) { out.push('<p>' + inlineMd(para.join(' ')) + '</p>'); para = []; }
+  }
+  function flushList() {
+    if (list.length) {
+      out.push('<ul>' + list.map(function (li) { return '<li>' + inlineMd(li) + '</li>'; }).join('') + '</ul>');
+      list = [];
+    }
+  }
+  lines.forEach(function (line) {
+    var t = line.trim();
+    if (!t) { flushPara(); flushList(); return; }
+    var hm = /^#{1,6}\s+(.*)$/.exec(t);
+    if (hm) { flushPara(); flushList(); out.push('<h4>' + inlineMd(hm[1]) + '</h4>'); return; }
+    var lm = /^[-*]\s+(.*)$/.exec(t);
+    if (lm) { flushPara(); list.push(lm[1]); return; }
+    flushList(); para.push(t);
+  });
+  flushPara(); flushList();
+  return out.join('');
+}
+
+/* ============================ guide parser ============================= */
+/* Import format — one header line per section, body until the next header:
+     @@ 0-13 | 1 | Feeding in weeks one and two | Guide §2.3
+     (markdown body…)
+   Fields: ageStartDays-ageEndDays | priority (1 = highest) | title | source (optional) */
+
+function slug(s) {
+  return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 48);
+}
+
+function parseGuide(text) {
+  var lines = String(text || '').split(/\r?\n/);
+  var rows = [], errors = [], cur = null;
+  function commit() {
+    if (!cur) return;
+    cur.bodyMarkdown = cur._body.join('\n').trim();
+    delete cur._body;
+    if (!cur.bodyMarkdown) errors.push('Line ' + cur._line + ': "' + cur.title + '" has no body.');
+    delete cur._line;
+    rows.push(cur);
+    cur = null;
+  }
+  lines.forEach(function (line, i) {
+    if (/^@@/.test(line)) {
+      commit();
+      var parts = line.replace(/^@@\s*/, '').split('|').map(function (p) { return p.trim(); });
+      var range = /^(\d+)\s*-\s*(\d+)$/.exec(parts[0] || '');
+      var title = parts[2] || '';
+      if (!range) { errors.push('Line ' + (i + 1) + ': bad age range "' + (parts[0] || '') + '" (expected e.g. 0-13).'); return; }
+      if (!title) { errors.push('Line ' + (i + 1) + ': missing title.'); return; }
+      var start = Number(range[1]), end = Number(range[2]);
+      if (end < start) { errors.push('Line ' + (i + 1) + ': range ends before it starts.'); return; }
+      var priority = parts[1] === '' || parts[1] === undefined ? 5 : Number(parts[1]);
+      if (isNaN(priority)) priority = 5;
+      cur = {
+        key: start + '-' + end + '|' + slug(title),
+        ageStartDays: start, ageEndDays: end,
+        title: title, priority: priority,
+        sourceSection: parts[3] || '',
+        _body: [], _line: i + 1
+      };
+    } else if (cur) {
+      cur._body.push(line);
+    } else if (line.trim()) {
+      errors.push('Line ' + (i + 1) + ': content before the first @@ header was ignored.');
+    }
+  });
+  commit();
+  return { rows: rows, errors: errors };
+}
+
+/* ============================== storage =============================== */
+
+var LS = {
+  get: function (k, dflt) {
+    try { var v = localStorage.getItem(k); return v === null ? dflt : v; }
+    catch (e) { return dflt; }
+  },
+  set: function (k, v) { try { localStorage.setItem(k, v); } catch (e) { /* full/blocked */ } },
+  getJSON: function (k, dflt) {
+    try { var v = localStorage.getItem(k); return v === null ? dflt : JSON.parse(v); }
+    catch (e) { return dflt; }
+  },
+  setJSON: function (k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { } },
+  del: function (k) { try { localStorage.removeItem(k); } catch (e) { } }
+};
+
+/* ===================== event normalize / serialize ==================== */
+
+function safeSegments(v) {
+  if (Array.isArray(v)) return v;
+  try { var a = JSON.parse(v || '[]'); return Array.isArray(a) ? a : []; }
+  catch (e) { return []; }
+}
+
+function numOrNull(v) {
+  return (v === '' || v === null || v === undefined || isNaN(Number(v))) ? null : Number(v);
+}
+
+function normalizeEvent(raw) {
+  raw = raw || {};
+  var q = raw.quantityMl;
+  return {
+    id: String(raw.id || ''),
+    type: String(raw.type || ''),
+    startedAt: String(raw.startedAt || ''),
+    endedAt: String(raw.endedAt || ''),
+    quantityMl: (q === '' || q === null || q === undefined || isNaN(Number(q))) ? null : Number(q),
+    side: String(raw.side || ''),
+    bottleContents: String(raw.bottleContents || ''),
+    diaperKind: String(raw.diaperKind || ''),
+    segments: raw.segments !== undefined ? safeSegments(raw.segments) : safeSegments(raw.segmentsJson),
+    notes: String(raw.notes || ''),
+    loggedBy: String(raw.loggedBy || ''),
+    createdAt: String(raw.createdAt || ''),
+    editedAt: String(raw.editedAt || ''),
+    medName: String(raw.medName || ''), medDose: String(raw.medDose || ''),
+    tempC: numOrNull(raw.tempC),
+    deleted: String(raw.deleted).toUpperCase() === 'TRUE',
+    clientKey: String(raw.clientKey || raw.id || '')
+  };
+}
+
+function serializeEvent(ev) {
+  return {
+    id: ev.id, schemaVersion: 2, type: ev.type,
+    startedAt: ev.startedAt, endedAt: ev.endedAt,
+    quantityMl: ev.quantityMl === null ? '' : String(ev.quantityMl),
+    side: ev.side, bottleContents: ev.bottleContents, diaperKind: ev.diaperKind,
+    segmentsJson: JSON.stringify(ev.segments || []),
+    notes: ev.notes, loggedBy: ev.loggedBy,
+    createdAt: ev.createdAt, editedAt: ev.editedAt,
+    deleted: ev.deleted ? 'TRUE' : 'FALSE', clientKey: ev.clientKey,
+    medName: ev.medName || '', medDose: ev.medDose || '',
+    tempC: ev.tempC === null || ev.tempC === undefined ? '' : String(ev.tempC)
+  };
+}
+
+function mergePatch(ev, patch) {
+  var next = Object.assign({}, ev);
+  Object.keys(patch || {}).forEach(function (k) {
+    var v = patch[k];
+    if (k === 'segmentsJson') next.segments = safeSegments(v);
+    else if (k === 'deleted') next.deleted = (v === true || v === 'TRUE');
+    else if (k === 'quantityMl' || k === 'tempC') next[k] = numOrNull(v);
+    else next[k] = v === null || v === undefined ? '' : String(v);
+  });
+  return next;
+}
+
+function normalizeGuide(r) {
+  return {
+    key: String(r.key || ''),
+    ageStartDays: Number(r.ageStartDays || 0),
+    ageEndDays: Number(r.ageEndDays || 0),
+    title: String(r.title || ''),
+    bodyMarkdown: String(r.bodyMarkdown || ''),
+    priority: isNaN(Number(r.priority)) ? 5 : Number(r.priority),
+    sourceSection: String(r.sourceSection || '')
+  };
+}
+
+/** Re-apply pending queue ops on top of a base map — pending edits win until flushed. */
+function applyOpMut(events, sBox, gBox, op) {
+  switch (op.kind) {
+    case 'createEvent': {
+      var ev = normalizeEvent(op.event);
+      if (ev.id) events[ev.id] = ev;
+      break;
+    }
+    case 'updateEvent': {
+      var cur = events[op.id];
+      if (cur) events[op.id] = mergePatch(cur, op.patch);
+      break;
+    }
+    case 'deleteEvent': {
+      var c = events[op.id];
+      if (c) events[op.id] = Object.assign({}, c, { deleted: true });
+      break;
+    }
+    case 'setSettings': {
+      var e2 = {};
+      Object.keys(op.entries || {}).forEach(function (k) { e2[k] = String(op.entries[k]); });
+      sBox.v = Object.assign({}, sBox.v, e2);
+      break;
+    }
+    case 'importGuide': {
+      var rows = (op.rows || []).map(normalizeGuide);
+      gBox.v = op.replaceAll ? rows : gBox.v.concat(rows);
+      break;
+    }
+  }
+}
+
+function applyOpsPure(state, ops) {
+  var events = Object.assign({}, state.events);
+  var sBox = { v: state.settings }, gBox = { v: state.guide };
+  (ops || []).forEach(function (op) { applyOpMut(events, sBox, gBox, op); });
+  return { events: events, settings: sBox.v, guide: gBox.v };
+}
+
+/* ============================ segment math ============================= */
+
+function sumSegments(segments, nowMs) {
+  var total = 0;
+  (segments || []).forEach(function (s) {
+    var a = fromIso(s.start), b = s.end ? fromIso(s.end) : nowMs;
+    if (!isNaN(a) && !isNaN(b) && b > a) total += b - a;
+  });
+  return total;
+}
+
+function lastSeg(segments) {
+  return segments && segments.length ? segments[segments.length - 1] : null;
+}
+
+function closeOpenSeg(segments, endIso) {
+  var segs = (segments || []).slice();
+  var last = lastSeg(segs);
+  if (last && !last.end) segs[segs.length - 1] = Object.assign({}, last, { end: endIso });
+  return segs;
+}
+
+function sideMs(segments, side, nowMs) {
+  return sumSegments((segments || []).filter(function (s) { return (s.side === 'right') === (side === 'right'); }), nowMs);
+}
+
+/** Back-to-back segments from a start time and minutes per side. */
+function buildSegments(startIso, firstSide, leftMin, rightMin) {
+  var t = fromIso(startIso), out = [];
+  (firstSide === 'right' ? ['right', 'left'] : ['left', 'right']).forEach(function (side) {
+    var m = side === 'left' ? leftMin : rightMin;
+    if (!(m > 0)) return;
+    out.push({ side: side, start: toIso(new Date(t)), end: toIso(new Date(t + m * 60000)) });
+    t += m * 60000;
+  });
+  return out;
+}
+
+function sidePath(segments) {
+  var path = [];
+  (segments || []).forEach(function (s) {
+    var initial = s.side === 'right' ? 'R' : s.side === 'left' ? 'L' : 'B';
+    if (path[path.length - 1] !== initial) path.push(initial);
+  });
+  return path.join('→');
+}
+
+/* ============================ today stats ============================== */
+
+function clipOverlap(sMs, eMs, winStart, winEnd) {
+  var a = Math.max(sMs, winStart), b = Math.min(eMs, winEnd);
+  return b > a ? b - a : 0;
+}
+
+/** Pure daily rollup + timeline geometry. events: array of normalized events. */
+function computeToday(events, nowMs, dayStart, endMs, spanMs) {
+  var out = {
+    feeds: 0, bottleMl: 0, nurseL: 0, nurseR: 0,
+    diapers: { wet: 0, dirty: 0, mixed: 0, total: 0 },
+    sleepMs: 0, longestMs: 0,
+    sleepBlocks: [], feedTicks: [], diaperTicks: []
+  };
+  var winEnd = Math.min(nowMs, endMs || nowMs);
+  var perMin = (spanMs || DAY_MS) / 1440; // 23h/25h daylight-saving days still fill the strip
+  events.forEach(function (ev) {
+    if (ev.deleted) return;
+    var s = fromIso(ev.startedAt);
+    if (isNaN(s)) return;
+    var e = ev.endedAt ? fromIso(ev.endedAt) : nowMs;
+    if (isNaN(e) || e < s) e = s;
+    var startedToday = s >= dayStart && (s < winEnd || s === nowMs);
+    var minOf = function (ms) { return Math.max(0, Math.min(1440, (ms - dayStart) / perMin)); };
+
+    if (ev.type === 'feed_bottle' && startedToday) {
+      out.feeds++;
+      if (ev.quantityMl) out.bottleMl += ev.quantityMl;
+      out.feedTicks.push({ min: minOf(s), kind: 'bottle' });
+    }
+    if (ev.type === 'feed_nurse') {
+      if (startedToday) { out.feeds++; out.feedTicks.push({ min: minOf(s), kind: 'nurse' }); }
+      var segs = ev.segments && ev.segments.length
+        ? ev.segments
+        : [{ side: ev.side || 'left', start: ev.startedAt, end: ev.endedAt || undefined }];
+      segs.forEach(function (sg) {
+        var a = fromIso(sg.start), b = sg.end ? fromIso(sg.end) : nowMs;
+        if (isNaN(a) || isNaN(b)) return;
+        var ms = clipOverlap(a, b, dayStart, winEnd);
+        if (sg.side === 'right') out.nurseR += ms; else out.nurseL += ms;
+      });
+    }
+    if (ev.type === 'diaper' && startedToday) {
+      var k = ev.diaperKind || 'wet';
+      if (out.diapers[k] === undefined) k = 'wet';
+      out.diapers[k]++; out.diapers.total++;
+      out.diaperTicks.push(minOf(s));
+    }
+    if (ev.type === 'sleep') {
+      var overlap = clipOverlap(s, e, dayStart, winEnd);
+      if (overlap > 0) {
+        out.sleepMs += overlap;
+        out.longestMs = Math.max(out.longestMs, e - s); // full stretch, incl. overnight
+        out.sleepBlocks.push({ from: minOf(Math.max(s, dayStart)), to: minOf(Math.min(e, winEnd)), open: !ev.endedAt });
+      }
+    }
+  });
+  return out;
+}
+
+/* =============================== reducer =============================== */
+
+var initialState = {
+  phase: 'boot', token: '', parent: '',
+  settings: {}, events: {}, guide: [], rev: '0',
+  queue: [], online: true, syncing: false, lastSyncAt: 0,
+  tab: 'log', panel: null, snack: null, held: false,
+  dismissed: [], badToken: '', setupDone: false
+};
+
+function reducer(state, action) {
+  switch (action.type) {
+    case 'INIT': {
+      var cache = action.cache || {};
+      var base = {
+        events: {}, settings: cache.settings || {}, guide: (cache.guide || []).map(normalizeGuide)
+      };
+      (cache.events || []).forEach(function (r) {
+        var ev = normalizeEvent(r); if (ev.id) base.events[ev.id] = ev;
+      });
+      var sBox = { v: base.settings }, gBox = { v: base.guide };
+      (action.queue || []).forEach(function (op) { applyOpMut(base.events, sBox, gBox, op); });
+      return Object.assign({}, state, {
+        phase: action.token ? 'main' : 'token',
+        token: action.token || '', parent: action.parent || '',
+        events: base.events, settings: sBox.v, guide: gBox.v,
+        rev: cache.rev || '0', queue: action.queue || [],
+        dismissed: action.dismissed || [], setupDone: !!action.setupDone,
+        online: typeof navigator !== 'undefined' ? navigator.onLine !== false : true
+      });
+    }
+    case 'SET_TOKEN': {
+      var next = Object.assign({}, state, { token: action.token, phase: 'main', badToken: '', parent: action.who || state.parent });
+      if (action.snapshot) return reducer(next, { type: 'MERGE', rev: action.rev, snapshot: action.snapshot });
+      return next;
+    }
+    case 'BAD_TOKEN':
+      // Link turned off: stop showing the family's data. Unsaved entries stay queued.
+      return Object.assign({}, state, { phase: 'token', badToken: action.reason || 'bad_token', events: {}, guide: [], settings: {}, panel: null });
+    case 'SET_PARENT':
+      return state.parent === action.parent ? state : Object.assign({}, state, { parent: action.parent });
+    case 'SET_HELD':
+      return state.held === action.held ? state : Object.assign({}, state, { held: action.held });
+    case 'ENQUEUE': {
+      var applied = applyOpsPure(state, action.ops);
+      return Object.assign({}, state, applied, {
+        queue: state.queue.concat(action.ops),
+        snack: action.snack ? Object.assign({ sid: uuid() }, action.snack) : state.snack
+      });
+    }
+    case 'APPLY_LOCAL_ONLY':
+      return Object.assign({}, state, applyOpsPure(state, action.ops));
+    case 'QUEUE_ACK': {
+      var gone = {};
+      (action.opIds || []).forEach(function (id) { gone[id] = true; });
+      return Object.assign({}, state, {
+        queue: state.queue.filter(function (o) { return !gone[o.opId]; })
+      });
+    }
+    case 'QUEUE_REMOVE':
+      return Object.assign({}, state, {
+        queue: state.queue.filter(function (o) { return o.opId !== action.opId; })
+      });
+    case 'MERGE': {
+      var events = {};
+      ((action.snapshot && action.snapshot.events) || []).forEach(function (r) {
+        var ev = normalizeEvent(r); if (ev.id) events[ev.id] = ev;
+      });
+      var sBox2 = { v: (action.snapshot && action.snapshot.settings) || {} };
+      var gBox2 = { v: ((action.snapshot && action.snapshot.guide) || []).map(normalizeGuide) };
+      state.queue.forEach(function (op) { applyOpMut(events, sBox2, gBox2, op); });
+      return Object.assign({}, state, {
+        events: events, settings: sBox2.v, guide: gBox2.v,
+        rev: action.rev, lastSyncAt: Date.now()
+      });
+    }
+    case 'SET_REV':
+      return Object.assign({}, state, { rev: action.rev, lastSyncAt: Date.now() });
+    case 'SET_ONLINE':
+      return Object.assign({}, state, { online: action.online });
+    case 'SET_SYNCING':
+      return Object.assign({}, state, { syncing: action.syncing });
+    case 'SET_TAB':
+      return Object.assign({}, state, { tab: action.tab, panel: null });
+    case 'OPEN_PANEL':
+      return Object.assign({}, state, { panel: action.panel });
+    case 'CLOSE_PANEL':
+      return Object.assign({}, state, { panel: null });
+    case 'SNACK':
+      return Object.assign({}, state, { snack: Object.assign({ sid: uuid() }, action.snack) });
+    case 'SNACK_HIDE':
+      if (action.sid && state.snack && state.snack.sid !== action.sid) return state;
+      return Object.assign({}, state, { snack: null });
+    case 'DISMISS_GUIDE':
+      if (state.dismissed.indexOf(action.key) >= 0) return state;
+      return Object.assign({}, state, { dismissed: state.dismissed.concat([action.key]) });
+    case 'SETUP_DONE':
+      return Object.assign({}, state, { setupDone: true });
+    default:
+      return state;
+  }
+}
+
+/* ============================= sync engine ============================= */
+
+var engine = (function () {
+  var _dispatch = null, _getState = null;
+  var _flushing = false, _flushAgain = false, _inFlight = {}, _attempted = {}, _retry = null;
+  var PERMANENT = { not_found: 1, forbidden: 1, unknown_op: 1 };
+
+  function apiPost(body) {
+    var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 25000) : null;
+    return fetch(EXEC_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(body),
+      redirect: 'follow',
+      signal: ctrl ? ctrl.signal : undefined
+    }).then(function (r) { return r.json(); })
+      .finally(function () { if (timer) clearTimeout(timer); });
+  }
+
+  function attach(dispatch, getState) { _dispatch = dispatch; _getState = getState; }
+
+  function enqueue(ops, snack) {
+    ops.forEach(function (o) { if (!o.opId) o.opId = uuid(); });
+    _dispatch({ type: 'ENQUEUE', ops: ops, snack: snack || null });
+    flushSoon(150);
+  }
+
+  function cancelOp(opId) {
+    // Once sent, the server may have it even if the reply never came: undo it there.
+    if (_inFlight[opId] || _attempted[opId]) return false;
+    var st = _getState();
+    if (!st.queue.some(function (o) { return o.opId === opId; })) return false;
+    _dispatch({ type: 'QUEUE_REMOVE', opId: opId });
+    return true;
+  }
+
+  function flushSoon(ms) { setTimeout(flush, ms || 0); }
+
+  function flush() {
+    if (_flushing) { _flushAgain = true; return; }
+    var st = _getState && _getState();
+    if (!st || !st.token || st.phase !== 'main') return;
+    var ops = st.queue.slice(0, 50);
+    _flushing = true;
+    ops.forEach(function (o) { _inFlight[o.opId] = true; _attempted[o.opId] = true; });
+    var held = false;
+    _dispatch({ type: 'SET_SYNCING', syncing: true });
+    apiPost({ token: st.token, rev: st.rev, ops: ops })
+      .then(function (resp) {
+        if (!resp || resp.ok !== true) {
+          if (resp && resp.error === 'bad_token') { LS.del('nw_token'); LS.del('nw_cache'); _dispatch({ type: 'BAD_TOKEN' }); }
+          throw new Error((resp && resp.error) || 'server_error');
+        }
+        // Only let go of an entry once the Sheet has it (or can never take it).
+        var acked = [], forbidden = 0;
+        (resp.results || []).forEach(function (r) {
+          if (r.ok || PERMANENT[r.error]) acked.push(r.opId); else held = true;
+          if (r.error === 'forbidden') forbidden++;
+        });
+        if (resp.who) { LS.set('nw_parent', resp.who); _dispatch({ type: 'SET_PARENT', parent: resp.who }); }
+        if (forbidden) _dispatch({ type: 'SNACK', snack: { msg: 'Only a parent can change that entry' } });
+        if (acked.length) _dispatch({ type: 'QUEUE_ACK', opIds: acked });
+        if (resp.snapshot) _dispatch({ type: 'MERGE', rev: resp.rev, snapshot: resp.snapshot });
+        else _dispatch({ type: 'SET_REV', rev: resp.rev });
+        _dispatch({ type: 'SET_ONLINE', online: true });
+        _dispatch({ type: 'SET_HELD', held: held });
+      })
+      .catch(function () {
+        _dispatch({ type: 'SET_ONLINE', online: false });
+      })
+      .finally(function () {
+        _flushing = false;
+        _inFlight = {};
+        _dispatch({ type: 'SET_SYNCING', syncing: false });
+        var st2 = _getState();
+        clearTimeout(_retry);
+        if (_flushAgain || (st2 && st2.queue.length)) {
+          _retry = setTimeout(flush, st2 && st2.online && !held ? 600 : 10000);
+          _flushAgain = false;
+        }
+      });
+  }
+
+  return { attach: attach, enqueue: enqueue, cancelOp: cancelOp, flush: flush, flushSoon: flushSoon, apiPost: apiPost };
+})();
+
+/* =============================== actions =============================== */
+
+var act = (function () {
+  var _dispatch = null, _getState = null;
+  function attach(dispatch, getState) { _dispatch = dispatch; _getState = getState; }
+
+  function baseEvent(type, extra) {
+    var nowIso = toIso(new Date());
+    var id = uuid();
+    return Object.assign({
+      id: id, clientKey: id, type: type,
+      startedAt: nowIso, endedAt: '', quantityMl: null, side: '',
+      bottleContents: '', diaperKind: '', segments: [], notes: '',
+      medName: '', medDose: '', tempC: null,
+      loggedBy: _getState().parent || '',
+      createdAt: nowIso, editedAt: nowIso, deleted: false
+    }, extra || {});
+  }
+
+  function createOp(ev) {
+    return { kind: 'createEvent', opId: uuid(), event: serializeEvent(ev) };
+  }
+
+  function patchOp(id, patch) {
+    return { kind: 'updateEvent', opId: uuid(), id: id, patch: patch };
+  }
+
+  function delOp(id) {
+    return { kind: 'deleteEvent', opId: uuid(), id: id, editedAt: toIso(new Date()) };
+  }
+
+  function createWithUndo(ev, msg) {
+    var op = createOp(ev);
+    engine.enqueue([op], {
+      msg: msg,
+      undo: { cancelOpId: op.opId, inverse: [delOp(ev.id)] }
+    });
+    return ev;
+  }
+
+  function undo(spec) {
+    if (!spec) return;
+    // The undo is the newest edit; stamp it now so it wins.
+    (spec.inverse || []).forEach(function (o) {
+      if (o.patch) o.patch.editedAt = toIso(new Date()); else o.editedAt = toIso(new Date());
+    });
+    if (spec.cancelOpId && engine.cancelOp(spec.cancelOpId)) {
+      _dispatch({ type: 'APPLY_LOCAL_ONLY', ops: spec.inverse || [] });
+    } else if (spec.inverse && spec.inverse.length) {
+      engine.enqueue(spec.inverse, null);
+    }
+    _dispatch({ type: 'SNACK_HIDE' });
+  }
+
+  /* ----- quick logs ----- */
+
+  function at(when) { var t = when || toIso(new Date()); return { startedAt: t, endedAt: t }; }
+
+  function logBottle(ml, contents, when) {
+    if (ml) LS.set('nw_lastBottleMl', String(ml));
+    LS.set('nw_lastContents', contents);
+    createWithUndo(baseEvent('feed_bottle', Object.assign({ quantityMl: ml, bottleContents: contents }, at(when))),
+      'Bottle' + (ml ? ' · ' + fmtVol(ml, _getState().settings) : '') + ' logged');
+  }
+
+  function logDiaper(kind, when) {
+    createWithUndo(baseEvent('diaper', Object.assign({ diaperKind: kind }, at(when))), 'Diaper · ' + kind + ' logged');
+  }
+
+  function logPump(ml, side, when) {
+    if (ml) LS.set('nw_lastPumpMl', String(ml));
+    createWithUndo(baseEvent('pump', Object.assign({ quantityMl: ml, side: side }, at(when))),
+      'Pumped' + (ml ? ' · ' + fmtVol(ml, _getState().settings) : '') + ' logged');
+  }
+
+  function logVitaminD(when) { createWithUndo(baseEvent('vitamin_d', at(when)), 'Vitamin D logged'); }
+
+  function logBath() { createWithUndo(baseEvent('bath', at()), 'Bath logged'); }
+
+  function logMed(name, dose, when) {
+    createWithUndo(baseEvent('med', Object.assign({ medName: name, medDose: dose }, at(when))), name + ' logged');
+  }
+
+  function logTemp(c, method, when) {
+    createWithUndo(baseEvent('temp', Object.assign({ tempC: c, notes: method }, at(when))),
+      fmtTemp(c, _getState().settings) + ' logged');
+  }
+
+  function logPastSleep(startIso, endIso) {
+    createWithUndo(baseEvent('sleep', { startedAt: startIso, endedAt: endIso }),
+      'Sleep · ' + fmtDur(fromIso(endIso) - fromIso(startIso)) + ' logged');
+  }
+
+  function logPastNurse(startIso, first, l, rt) {
+    var segs = buildSegments(startIso, first, l, rt);
+    createWithUndo(baseEvent('feed_nurse', {
+      startedAt: startIso, endedAt: lastSeg(segs).end, side: lastSeg(segs).side, segments: segs
+    }), 'Nursed ' + (l + rt) + 'm logged');
+  }
+
+  function logTummy(mins) {
+    var now = new Date();
+    createWithUndo(baseEvent('tummy_time', {
+      startedAt: toIso(new Date(now.getTime() - mins * 60000)),
+      endedAt: toIso(now)
+    }), 'Tummy time · ' + mins + 'm logged');
+  }
+
+  function logNote(text) {
+    var nowIso = toIso(new Date());
+    createWithUndo(baseEvent('note', { notes: text, endedAt: nowIso }), 'Note saved');
+  }
+
+  /* ----- timers ----- */
+
+  function openOfType(type) {
+    var events = _getState().events;
+    var ids = Object.keys(events);
+    for (var i = 0; i < ids.length; i++) {
+      var ev = events[ids[i]];
+      if (ev.type === type && !ev.endedAt && !ev.deleted) return ev;
+    }
+    return null;
+  }
+
+  function startNurse(side) {
+    if (openOfType('feed_nurse')) {
+      _dispatch({ type: 'SNACK', snack: { msg: 'A nursing timer is already running' } });
+      return;
+    }
+    var nowIso = toIso(new Date());
+    createWithUndo(baseEvent('feed_nurse', {
+      side: side, segments: [{ side: side, start: nowIso }]
+    }), 'Nursing started · ' + (side === 'right' ? 'right' : 'left'));
+  }
+
+  function nurseSwitch(ev) {
+    var nowIso = toIso(new Date());
+    var last = lastSeg(ev.segments);
+    var newSide = (last && last.side) === 'left' ? 'right' : 'left';
+    var segs = closeOpenSeg(ev.segments, nowIso);
+    segs.push({ side: newSide, start: nowIso });
+    engine.enqueue([patchOp(ev.id, {
+      segmentsJson: JSON.stringify(segs), side: newSide, editedAt: nowIso
+    })], null);
+  }
+
+  function nursePauseResume(ev) {
+    var nowIso = toIso(new Date());
+    var last = lastSeg(ev.segments);
+    var segs;
+    if (last && !last.end) {
+      segs = closeOpenSeg(ev.segments, nowIso); // pause
+    } else {
+      segs = (ev.segments || []).slice();
+      segs.push({ side: (last && last.side) || ev.side || 'left', start: nowIso }); // resume
+    }
+    engine.enqueue([patchOp(ev.id, { segmentsJson: JSON.stringify(segs), editedAt: nowIso })], null);
+  }
+
+  function nurseDone(ev) {
+    var nowIso = toIso(new Date());
+    var segs = closeOpenSeg(ev.segments, nowIso);
+    var elapsed = sumSegments(segs, Date.now());
+    var op = patchOp(ev.id, { endedAt: nowIso, segmentsJson: JSON.stringify(segs), editedAt: nowIso });
+    engine.enqueue([op], {
+      msg: 'Nursed ' + fmtDur(elapsed),
+      undo: {
+        cancelOpId: op.opId,
+        inverse: [patchOp(ev.id, {
+          endedAt: '', segmentsJson: JSON.stringify(ev.segments || []), editedAt: toIso(new Date())
+        })]
+      }
+    });
+  }
+
+  function startSleep() {
+    if (openOfType('sleep')) return;
+    createWithUndo(baseEvent('sleep', {}), 'Sleep started');
+  }
+
+  function stopSleep(ev) {
+    var nowIso = toIso(new Date());
+    var elapsed = Date.now() - fromIso(ev.startedAt);
+    var op = patchOp(ev.id, { endedAt: nowIso, editedAt: nowIso });
+    engine.enqueue([op], {
+      msg: 'Slept ' + fmtDur(elapsed),
+      undo: {
+        cancelOpId: op.opId,
+        inverse: [patchOp(ev.id, { endedAt: '', editedAt: toIso(new Date()) })]
+      }
+    });
+  }
+
+  /* ----- edit / delete / settings / guide ----- */
+
+  function saveEdit(ev, fields) {
+    var patch = {}, inverse = {};
+    Object.keys(fields).forEach(function (k) {
+      var newV = fields[k], oldV;
+      if (k === 'segmentsJson') {
+        oldV = JSON.stringify(ev.segments || []);
+      } else if (k === 'quantityMl' || k === 'tempC') {
+        oldV = ev[k] === null ? '' : String(ev[k]);
+        newV = newV === null || newV === '' ? '' : String(newV);
+      } else {
+        oldV = String(ev[k] === null || ev[k] === undefined ? '' : ev[k]);
+        newV = String(newV === null || newV === undefined ? '' : newV);
+      }
+      if (newV !== oldV) { patch[k] = newV; inverse[k] = oldV; }
+    });
+    if (!Object.keys(patch).length) { _dispatch({ type: 'CLOSE_PANEL' }); return; }
+    patch.editedAt = toIso(new Date());
+    inverse.editedAt = toIso(new Date());
+    var op = patchOp(ev.id, patch);
+    engine.enqueue([op], {
+      msg: 'Saved',
+      undo: { cancelOpId: op.opId, inverse: [patchOp(ev.id, inverse)] }
+    });
+    _dispatch({ type: 'CLOSE_PANEL' });
+  }
+
+  function softDelete(ev, label) {
+    var op = delOp(ev.id);
+    engine.enqueue([op], {
+      msg: (label || 'Entry') + ' deleted',
+      undo: {
+        cancelOpId: op.opId,
+        inverse: [patchOp(ev.id, { deleted: 'FALSE', editedAt: toIso(new Date()) })]
+      }
+    });
+    _dispatch({ type: 'CLOSE_PANEL' });
+  }
+
+  function saveSettings(entries) {
+    engine.enqueue([{ kind: 'setSettings', opId: uuid(), entries: entries }], { msg: 'Settings saved' });
+  }
+
+  function importGuide(rows, replaceAll) {
+    engine.enqueue([{ kind: 'importGuide', opId: uuid(), rows: rows, replaceAll: !!replaceAll }],
+      { msg: 'Imported ' + rows.length + ' guide section' + (rows.length === 1 ? '' : 's') });
+    _dispatch({ type: 'CLOSE_PANEL' });
+  }
+
+  return {
+    attach: attach, undo: undo,
+    logBottle: logBottle, logDiaper: logDiaper, logPump: logPump,
+    logVitaminD: logVitaminD, logBath: logBath, logMed: logMed,
+    logTummy: logTummy, logNote: logNote, logTemp: logTemp,
+    logPastSleep: logPastSleep, logPastNurse: logPastNurse,
+    startNurse: startNurse, nurseSwitch: nurseSwitch,
+    nursePauseResume: nursePauseResume, nurseDone: nurseDone,
+    startSleep: startSleep, stopSleep: stopSleep,
+    openOfType: openOfType,
+    saveEdit: saveEdit, softDelete: softDelete,
+    saveSettings: saveSettings, importGuide: importGuide
+  };
+})();
+
+/* ============================= components ============================== */
+/* Everything below touches React; the test harness never renders. */
+
+var R = (typeof React !== 'undefined') ? React : null;
+
+function h(tag, props) {
+  var kids = Array.prototype.slice.call(arguments, 2);
+  var t = tag, cls = null;
+  if (typeof tag === 'string' && tag.indexOf('.') >= 0) {
+    var parts = tag.split('.');
+    t = parts.shift() || 'div';
+    cls = parts.join(' ');
+  }
+  props = props || {};
+  if (cls) props.className = props.className ? props.className + ' ' + cls : cls;
+  return R.createElement.apply(R, [t, props].concat(kids));
+}
+
+function useNow(intervalMs) {
+  var s = R.useState(Date.now());
+  R.useEffect(function () {
+    var t = setInterval(function () { s[1](Date.now()); }, intervalMs);
+    return function () { clearInterval(t); };
+  }, [intervalMs]);
+  return s[0];
+}
+
+/* --- icons: one stroke family, 24px --- */
+var PATHS = {
+  thermo: 'M10 13.5V5a2 2 0 114 0v8.5a4 4 0 11-4 0zM12 9v7',
+  heart: 'M12 20.2S4.6 15.7 3 11.6C1.9 8.6 3.8 5.5 6.8 5.5c2 0 3.6 1.2 5.2 3.1 1.6-1.9 3.2-3.1 5.2-3.1 3 0 4.9 3.1 3.8 6.1-1.6 4.1-9 8.6-9 8.6z',
+  bottle: 'M10 3h4M11 3v3h2V3M9.5 8.5C8 10 7 11.8 7 14v5a2 2 0 002 2h6a2 2 0 002-2v-5c0-2.2-1-4-2.5-5.5L13 6h-2l-1.5 2.5z',
+  diaper: 'M4 8h16v3a8 8 0 01-6.2 7.8L12 19.2l-1.8-.4A8 8 0 014 11V8zM4 8V6h16v2',
+  moon: 'M20 13.5A8 8 0 1110.5 4 6.5 6.5 0 0020 13.5z',
+  pump: 'M9.5 3h5M11 3v5.2l-4.6 7.4A3.2 3.2 0 009.1 21h5.8a3.2 3.2 0 002.7-5.4L13 8.2V3',
+  sun: 'M12 8a4 4 0 100 8 4 4 0 000-8zM12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4',
+  dots: 'M5 12h.01M12 12h.01M19 12h.01',
+  plus: 'M12 5v14M5 12h14',
+  bars: 'M5 20v-6M12 20V5M19 20v-9',
+  dial: 'M4 7h10M18 7h2M14 7a2 2 0 104 0 2 2 0 00-4 0M4 17h2M10 17h10M6 17a2 2 0 104 0 2 2 0 00-4 0'
+};
+
+function Icon(name, opts) {
+  opts = opts || {};
+  return h('svg', {
+    width: opts.size || 22, height: opts.size || 22, viewBox: '0 0 24 24',
+    fill: 'none', stroke: 'currentColor', strokeWidth: 1.8,
+    strokeLinecap: 'round', strokeLinejoin: 'round',
+    style: opts.style, 'aria-hidden': true
+  }, h('path', { d: PATHS[name] || PATHS.plus }));
+}
+
+/* --- generic bottom sheet --- */
+function Sheet(props) {
+  return h(R.Fragment, null,
+    h('div.scrim', { onClick: props.onClose }),
+    h('div.sheet', { role: 'dialog', 'aria-label': props.title || 'Panel' },
+      h('div.sheet-grab'),
+      props.title ? h('h3', null, props.title) : null,
+      props.children
+    )
+  );
+}
+
+function Snackbar(props) {
+  var snack = props.snack;
+  R.useEffect(function () {
+    if (!snack) return;
+    var t = setTimeout(function () {
+      props.dispatch({ type: 'SNACK_HIDE', sid: snack.sid });
+    }, 6000);
+    return function () { clearTimeout(t); };
+  }, [snack && snack.sid]);
+  if (!snack) return null;
+  return h('div.snack', { role: 'status' },
+    h('span', null, snack.msg),
+    snack.undo ? h('button', { onClick: function () { act.undo(snack.undo); } }, 'UNDO') : null
+  );
+}
+
+function SyncDot(props) {
+  var cls = 'syncdot' + (props.online === false ? ' offline' : (props.syncing ? ' on' : ''));
+  var label = props.online === false ? 'Offline — changes will sync when you reconnect' : 'Syncing';
+  return h('div', { className: cls, title: label, 'aria-label': label });
+}
+
+/* --- onboarding --- */
+
+function LinkGate(props) {
+  var vS = R.useState(''), errS = R.useState(''), busyS = R.useState(false);
+  function submit() {
+    var m = /[?&]k=([A-Za-z0-9]+)/.exec(vS[0]);
+    var key = m ? m[1] : vS[0].trim();
+    if (!key) return;
+    busyS[1](true); errS[1]('');
+    engine.apiPost({ token: key, rev: '0', ops: [] }).then(function (resp) {
+      busyS[1](false);
+      if (resp && resp.ok === true) {
+        LS.set('nw_token', key); LS.set('nw_parent', resp.who);
+        props.dispatch({ type: 'SET_TOKEN', token: key, who: resp.who, rev: resp.rev, snapshot: resp.snapshot });
+        engine.flushSoon(100);
+      } else if (resp && resp.error === 'not_setup') {
+        errS[1]('Setup has not been run yet. In the Sheet, choose Nightwatch → Run setup / repair.');
+      } else {
+        errS[1]('That link is not active. Ask for a new one from the Nightwatch menu in the Sheet.');
+      }
+    }).catch(function () {
+      busyS[1](false);
+      errS[1]("Couldn't reach the Sheet. Check your connection and try again.");
+    });
+  }
+  return h('div.shell', null, h('div.gate', null,
+    h('div.wordmark', null, 'Nightwatch'),
+    h('h1', null, props.revoked ? 'This link was turned off' : 'Open your personal link'),
+    h('p.hint.center', null, 'Each person has their own link. Open it in Safari and add that page to the Home Screen, or paste it here.'),
+    h('input', {
+      value: vS[0], placeholder: 'Paste your link', autoCapitalize: 'off', autoCorrect: 'off',
+      onChange: function (e) { vS[1](e.target.value); },
+      onKeyDown: function (e) { if (e.key === 'Enter') submit(); }
+    }),
+    errS[0] ? h('div.err.center', null, errS[0]) : null,
+    h('div.btnrow', null,
+      h('button.btn.primary', { onClick: submit, disabled: busyS[0] }, busyS[0] ? 'Checking…' : 'Continue'))
+  ));
+}
+
+function SetupSheet(props) {
+  var s = props.settings;
+  var f = R.useState({
+    babyName: s.babyName || '', dateOfBirth: s.dateOfBirth || '',
+    dueDate: s.dueDate || '', volumeUnit: s.volumeUnit || 'ml'
+  })[0];
+  var tick = R.useState(0);
+  function set(k, v) { f[k] = v; tick[1](tick[0] + 1); }
+  function done(save) {
+    if (save) {
+      act.saveSettings({
+        babyName: f.babyName, dateOfBirth: f.dateOfBirth,
+        dueDate: f.dueDate, volumeUnit: f.volumeUnit
+      });
+    }
+    LS.set('nw_setupDone', '1');
+    props.dispatch({ type: 'SETUP_DONE' });
+  }
+  return h(Sheet, { title: 'About the baby', onClose: function () { done(false); } },
+    h('label.fld', null, 'Name'),
+    h('input', { value: f.babyName, onChange: function (e) { set('babyName', e.target.value); } }),
+    h('label.fld', null, 'Date of birth'),
+    h('input', { type: 'date', value: f.dateOfBirth, onChange: function (e) { set('dateOfBirth', e.target.value); } }),
+    h('label.fld', null, 'Due date (for corrected age — optional)'),
+    h('input', { type: 'date', value: f.dueDate, onChange: function (e) { set('dueDate', e.target.value); } }),
+    h('label.fld', null, 'Volumes in'),
+    h('div.seg', null,
+      ['ml', 'oz'].map(function (u) {
+        return h('button', {
+          key: u, className: f.volumeUnit === u ? 'on' : '',
+          onClick: function () { set('volumeUnit', u); }
+        }, u);
+      })
+    ),
+    h('div.btnrow', null,
+      h('button.btn', { onClick: function () { done(false); } }, 'Later'),
+      h('button.btn.primary', { onClick: function () { done(true); } }, 'Save')
+    )
+  );
+}
+
+/* --- status strip --- */
+
+function latestEvent(events, pred) {
+  var best = null, bestT = -1;
+  Object.keys(events).forEach(function (id) {
+    var ev = events[id];
+    if (ev.deleted || !pred(ev)) return;
+    var t = fromIso(ev.startedAt);
+    if (!isNaN(t) && t > bestT) { bestT = t; best = ev; }
+  });
+  return best;
+}
+
+function StatusStrip(props) {
+  var now = useNow(30000);
+  var events = props.events, settings = props.settings;
+
+  var openNurse = act.openOfType('feed_nurse');
+  var openSleep = act.openOfType('sleep');
+
+  var lastFeed = latestEvent(events, function (ev) {
+    return ev.type === 'feed_nurse' || ev.type === 'feed_bottle';
+  });
+  var feedBig = '—', feedSub = 'no feeds yet';
+  if (openNurse) {
+    feedBig = 'now';
+    feedSub = 'nursing · ' + sidePath(openNurse.segments);
+  } else if (lastFeed) {
+    var ref = fromIso(lastFeed.startedAt); // start to start, as AAP counts nursing
+    feedBig = fmtAgo(now - ref);
+    feedSub = lastFeed.type === 'feed_bottle'
+      ? 'bottle' + (lastFeed.quantityMl ? ' · ' + fmtVol(lastFeed.quantityMl, settings) : '')
+      : 'nursed · ' + (sidePath(lastFeed.segments) || (lastFeed.side === 'right' ? 'R' : 'L'));
+  }
+
+  var sleepBig = '—', sleepSub = 'no sleep logged';
+  if (openSleep) {
+    sleepBig = fmtAgo(now - fromIso(openSleep.startedAt));
+    sleepSub = 'asleep';
+  } else {
+    var lastSleep = latestEvent(events, function (ev) { return ev.type === 'sleep' && ev.endedAt; });
+    if (lastSleep) {
+      sleepBig = fmtAgo(now - fromIso(lastSleep.endedAt));
+      sleepSub = 'awake';
+    }
+  }
+
+  var lastDiaper = latestEvent(events, function (ev) { return ev.type === 'diaper'; });
+  var diaperBig = lastDiaper ? fmtAgo(now - fromIso(lastDiaper.startedAt)) : '—';
+  var diaperSub = lastDiaper ? lastDiaper.diaperKind : 'no diapers yet';
+
+  function cell(tint, label, big, sub) {
+    return h('div', { className: 'strip-cell tint-' + tint },
+      h('span.cap', null, label),
+      h('div.strip-big.num', null, big),
+      h('div.strip-sub', null, sub)
+    );
+  }
+  return h('div.strip', null, h('div.strip-row', null,
+    cell('feed', 'Feed began', feedBig, feedSub),
+    cell('sleep', openSleep ? 'Asleep' : 'Awake', sleepBig, sleepSub),
+    cell('diaper', 'Diaper', diaperBig, diaperSub)
+  ));
+}
+
+/* --- active timer cards --- */
+
+function NurseCard(props) {
+  var now = useNow(1000);
+  var ev = props.ev;
+  var last = lastSeg(ev.segments);
+  var paused = !!(last && last.end);
+  var side = (last && last.side) || ev.side || 'left';
+  var long = sumSegments(ev.segments, now) > 60 * 60000;
+  return h('div.timer.feed', null,
+    h('div.timer-top', null,
+      h('div', null,
+        h('span.cap', null, 'Nursing · ' + (side === 'right' ? 'right' : 'left')),
+        paused ? h('div.pause-note', null, 'paused') : null,
+        long ? h('div.pause-note', null, 'Left running? Tap Done, then fix the minutes.') : null
+      ),
+      h('div.timer-elapsed.num', null, fmtTimer(sumSegments(ev.segments, now)))
+    ),
+    h('div.timer-actions', null,
+      h('button.tbtn', { onClick: function () { act.nurseSwitch(ev); } }, 'Switch side'),
+      h('button.tbtn', { onClick: function () { act.nursePauseResume(ev); } }, paused ? 'Resume' : 'Pause'),
+      h('button.tbtn.primary', { onClick: function () { act.nurseDone(ev); } }, 'Done')
+    )
+  );
+}
+
+function SleepCard(props) {
+  var now = useNow(1000);
+  var ev = props.ev;
+  return h('div.timer', null,
+    h('div.timer-top', null,
+      h('div', null, h('span.cap', null, 'Sleeping'),
+        h('div.pause-note', null, 'since ' + fmtClock(ev.startedAt))),
+      h('div.timer-elapsed.num', null, fmtTimer(now - fromIso(ev.startedAt)))
+    ),
+    h('div.timer-actions', null,
+      h('button.tbtn.primary', { onClick: function () { act.stopSleep(ev); } }, 'Woke up')
+    )
+  );
+}
+
+/* --- quick-log grid --- */
+
+function QuickGrid(props) {
+  var events = props.events, settings = props.settings;
+  var openNurse = act.openOfType('feed_nurse');
+  var openSleep = act.openOfType('sleep');
+  var todayStart = dayStartMs(Date.now());
+  var vitDToday = !!latestEvent(events, function (ev) {
+    return ev.type === 'vitamin_d' && fromIso(ev.startedAt) >= todayStart;
+  });
+  function open(kind) { return function () { props.dispatch({ type: 'OPEN_PANEL', panel: { kind: kind } }); }; }
+
+  function bigBtn(cls, icon, label, sub, onClick, extra) {
+    return h('button', {
+      className: 'big ' + cls + (extra && extra.live ? ' live' : ''),
+      onClick: onClick, key: icon
+    },
+      Icon(icon),
+      h('span', null, label, sub ? h('span.sub', null, sub) : null)
+    );
+  }
+
+  return h(R.Fragment, null,
+    h('div.grid', null,
+      bigBtn('a-feed', 'heart', 'Nurse', openNurse ? 'timer running' : 'starts timer',
+        openNurse ? function () { window.scrollTo(0, 0); } : open('nurse')),
+      bigBtn('a-feed', 'bottle', 'Bottle', LS.get('nw_lastBottleMl', '') ?
+        'last ' + fmtVol(Number(LS.get('nw_lastBottleMl')), settings) : null, open('bottle')),
+      bigBtn('a-diaper', 'diaper', 'Diaper', null, open('diaper')),
+      bigBtn('a-sleep', 'moon',
+        openSleep ? 'Wake up' : 'Sleep',
+        openSleep ? 'tap when awake' : 'starts timer',
+        openSleep ? function () { act.stopSleep(openSleep); } : function () { act.startSleep(); },
+        { live: !!openSleep }),
+      bigBtn('a-util', 'pump', 'Pump', null, open('pump')),
+      bigBtn('a-util', 'sun', 'Vitamin D', vitDToday ? '✓ given today' : 'one tap',
+        vitDToday ? open('vitd') : function () { act.logVitaminD(); })
+    ),
+    h('div.more-row', null,
+      h('button.chip.grow.small', { onClick: open('med') }, 'Med'),
+      h('button.chip.grow.small', { onClick: open('temp') }, 'Temp'),
+      h('button.chip.grow.small', { onClick: open('tummy') }, 'Tummy'),
+      h('button.chip.grow.small', { onClick: function () { act.logBath(); } }, 'Bath'),
+      h('button.chip.grow.small', { onClick: open('note') }, 'Note')
+    ),
+    h('div.more-row', null,
+      h('button.chip.grow.small', { onClick: open('pastnurse') }, '+ Past nursing'),
+      h('button.chip.grow.small', { onClick: open('pastsleep') }, '+ Past sleep')
+    )
+  );
+}
+
+/* --- log panels --- */
+
+/** When did it happen? value: '' = now, else ISO. Never in the future. */
+function When(props) {
+  var pickS = R.useState(0), v = pickS[0];
+  function pick(m) {
+    pickS[1](m);
+    props.onChange(m === 'at' ? props.value || toIso(new Date()) : m ? toIso(new Date(Date.now() - m * 60000)) : '');
+  }
+  return h('div.whenrow', null,
+    h('div.cap', { style: { marginBottom: '6px' } }, 'When'),
+    h('div.chips', null, [[0, 'Now'], [15, '15m ago'], [30, '30m'], [60, '1h'], ['at', 'Other']].map(function (o) {
+      return h('button', { key: o[0], className: 'chip small' + (v === o[0] ? ' sel' : ''), onClick: function () { pick(o[0]); } }, o[1]);
+    })),
+    v === 'at' ? h('input', {
+      type: 'datetime-local', value: isoToInput(props.value), max: isoToInput(toIso(new Date())), style: { marginTop: '8px' },
+      onChange: function (e) {
+        var iso = inputToIso(e.target.value);
+        if (iso) props.onChange(fromIso(iso) > Date.now() ? '' : iso);
+      }
+    }) : null
+  );
+}
+
+function ageDays(settings) {
+  var a = computeAges(settings.dateOfBirth, settings.dueDate, new Date());
+  return a ? a.chrono : null;
+}
+
+function AmountChips(props) {
+  var settings = props.settings;
+  var last = Number(props.last || 0) || null;
+  var presets = props.pump ? [30, 60, 90, 120] : volPresets(ageDays(settings), settings);
+  var list = [];
+  if (last && presets.indexOf(last) < 0) list.push(last);
+  list = list.concat(presets);
+  return h('div.chips', null,
+    list.map(function (ml) {
+      return h('button.chip', {
+        key: ml,
+        onClick: function () { props.onPick(ml); }
+      }, (last === ml ? '★ ' : '') + fmtVol(ml, settings));
+    }),
+    h('button.chip', { onClick: function () { props.onPick(null); } }, 'Skip amount')
+  );
+}
+
+function CustomAmount(props) {
+  var vS = R.useState('');
+  var unit = (props.settings.volumeUnit || 'ml');
+  return h('div', { style: { display: 'flex', gap: '8px', marginTop: '10px' } },
+    h('input', {
+      type: 'number', inputMode: 'decimal', placeholder: 'Custom (' + unit + ')',
+      value: vS[0], onChange: function (e) { vS[1](e.target.value); }
+    }),
+    h('button.btn.primary', {
+      style: { flex: '0 0 92px' },
+      onClick: function () {
+        var ml = volInputToMl(vS[0], props.settings);
+        if (ml) props.onPick(ml);
+      }
+    }, 'Log')
+  );
+}
+
+function BottlePanel(props) {
+  var settings = props.settings;
+  var cS = R.useState(LS.get('nw_lastContents', 'breastmilk'));
+  var wS = R.useState('');
+  function logIt(ml) { act.logBottle(ml, cS[0], wS[0]); props.close(); }
+  return h(Sheet, { title: 'Bottle feed', onClose: props.close },
+    h('div.seg', null,
+      [['breastmilk', 'Breast milk'], ['formula', 'Formula'], ['mixed', 'Mixed']].map(function (opt) {
+        return h('button', {
+          key: opt[0], className: cS[0] === opt[0] ? 'on' : '',
+          onClick: function () { cS[1](opt[0]); }
+        }, opt[1]);
+      })
+    ),
+    h('div.section.cap', null, 'Amount — tap to log'),
+    h(AmountChips, { settings: settings, last: LS.get('nw_lastBottleMl', ''), onPick: logIt }),
+    h(CustomAmount, { settings: settings, onPick: logIt }),
+    h(When, { value: wS[0], onChange: wS[1] })
+  );
+}
+
+function NursePanel(props) {
+  function start(side) { act.startNurse(side); props.close(); }
+  var prev = latestEvent(props.events, function (ev) { return ev.type === 'feed_nurse' && ev.endedAt; });
+  var prevSide = prev && ((lastSeg(prev.segments) || {}).side || prev.side);
+  var next = prevSide === 'left' ? 'right' : prevSide === 'right' ? 'left' : '';
+  return h(Sheet, { title: 'Start nursing', onClose: props.close },
+    h('div.chips', null,
+      h('button.chip.grow', { onClick: function () { start('left'); } }, next === 'left' ? 'Left · next' : 'Left'),
+      h('button.chip.grow', { onClick: function () { start('right'); } }, next === 'right' ? 'Right · next' : 'Right')
+    ),
+    h('p.hint', { style: { marginTop: '10px' } }, 'Tapping a side starts the timer. Switch or pause any time.')
+  );
+}
+
+function DiaperPanel(props) {
+  var wS = R.useState('');
+  function logIt(kind) { act.logDiaper(kind, wS[0]); props.close(); }
+  return h(Sheet, { title: 'Diaper', onClose: props.close },
+    h('div.chips', null,
+      h('button.chip.grow', { onClick: function () { logIt('wet'); } }, 'Wet'),
+      h('button.chip.grow', { onClick: function () { logIt('dirty'); } }, 'Dirty'),
+      h('button.chip.grow', { onClick: function () { logIt('mixed'); } }, 'Mixed')
+    ),
+    h(When, { value: wS[0], onChange: wS[1] })
+  );
+}
+
+function PumpPanel(props) {
+  var settings = props.settings;
+  var sideS = R.useState('both');
+  var wS = R.useState('');
+  function logIt(ml) { act.logPump(ml, sideS[0], wS[0]); props.close(); }
+  return h(Sheet, { title: 'Pumped', onClose: props.close },
+    h('div.seg', null,
+      [['left', 'Left'], ['right', 'Right'], ['both', 'Both']].map(function (opt) {
+        return h('button', {
+          key: opt[0], className: sideS[0] === opt[0] ? 'on' : '',
+          onClick: function () { sideS[1](opt[0]); }
+        }, opt[1]);
+      })
+    ),
+    h('div.section.cap', null, 'Total amount — tap to log'),
+    h(AmountChips, { pump: true, settings: settings, last: LS.get('nw_lastPumpMl', ''), onPick: logIt }),
+    h(CustomAmount, { settings: settings, onPick: logIt }),
+    h(When, { value: wS[0], onChange: wS[1] })
+  );
+}
+
+function whoName(slot, s) {
+  return slot === 'p1' ? (s.parent1Name || 'Parent 1') : slot === 'p2' ? (s.parent2Name || 'Parent 2')
+    : slot === 'care' ? (s.caregiverName || 'Caregiver') : 'someone';
+}
+
+function MedPanel(props) {
+  var nameS = R.useState(''), doseS = R.useState(''), wS = R.useState('');
+  var now = useNow(30000), s = props.settings;
+  var seen = {}, recent = [];
+  Object.keys(props.events).map(function (id) { return props.events[id]; })
+    .filter(function (e) { return e.type === 'med' && e.medName && !e.deleted; })
+    .sort(function (a, b) { return fromIso(b.startedAt) - fromIso(a.startedAt); })
+    .forEach(function (e) {
+      var k = e.medName.toLowerCase();
+      if (!seen[k]) { seen[k] = e; recent.push(e); }
+    });
+  var last = seen[nameS[0].trim().toLowerCase()];
+  return h(Sheet, { title: 'Medication', onClose: props.close },
+    recent.length ? h('div.chips', null, recent.slice(0, 4).map(function (e) {
+      return h('button.chip.small', { key: e.id, onClick: function () { nameS[1](e.medName); doseS[1](e.medDose); } },
+        e.medName + ' · ' + fmtAgo(now - fromIso(e.startedAt)));
+    })) : null,
+    h('label.fld', null, 'What'),
+    h('input', { value: nameS[0], onChange: function (e) { nameS[1](e.target.value); } }),
+    h('label.fld', null, 'Dose given'),
+    h('input', { value: doseS[0], placeholder: 'e.g. 0.3 ml', onChange: function (e) { doseS[1](e.target.value); } }),
+    last ? h('div.alert', null, 'Last given ' + fmtAgo(now - fromIso(last.startedAt)) + ' ago (' + fmtWhen(last.startedAt, now) + ') by ' +
+      whoName(last.loggedBy, s) + (last.medDose ? ', ' + last.medDose : '') + '.') : null,
+    h(When, { value: wS[0], onChange: wS[1] }),
+    h('div.btnrow', null, h('button.btn.primary', {
+      disabled: !nameS[0].trim(),
+      onClick: function () { act.logMed(nameS[0].trim(), doseS[0].trim(), wS[0]); props.close(); }
+    }, 'Log'))
+  );
+}
+
+function VitDPanel(props) {
+  var now = useNow(30000);
+  var last = latestEvent(props.events, function (e) { return e.type === 'vitamin_d'; });
+  return h(Sheet, { title: 'Vitamin D already given today', onClose: props.close },
+    last ? h('p', null, whoName(last.loggedBy, props.settings) + ' logged it at ' + fmtWhen(last.startedAt, now) + '.') : null,
+    h('div.btnrow', null,
+      h('button.btn', { onClick: function () { act.logVitaminD(); props.close(); } }, 'Log another'),
+      h('button.btn.primary', { onClick: props.close }, "Don't log"))
+  );
+}
+
+function TempPanel(props) {
+  var s = props.settings, vS = R.useState(''), mS = R.useState('rectal'), wS = R.useState(''), doneS = R.useState(null);
+  var c = tempInputToC(vS[0], s), age = ageDays(s), young = age === null || age <= 92;
+  if (doneS[0] !== null) {
+    return h(Sheet, { title: fmtTemp(doneS[0], s) + ' logged', onClose: props.close },
+      h('div.alert', { role: 'alert' },
+        h('strong', null, young ? 'Call the pediatrician now.' : 'This is a fever.'),
+        h('p', null, young
+          ? 'For a baby 3 months or younger, AAP guidance is to call immediately for a rectal temperature of 100.4°F (38°C) or higher, even with no other symptoms.'
+          : 'Check with the pediatrician about what to do at this age.')),
+      h('div.btnrow', null, h('button.btn', { onClick: props.close }, 'Close')));
+  }
+  return h(Sheet, { title: 'Temperature', onClose: props.close },
+    h('div.seg', null, ['rectal', 'underarm', 'other'].map(function (m) {
+      return h('button', { key: m, className: mS[0] === m ? 'on' : '', onClick: function () { mS[1](m); } }, m);
+    })),
+    h('label.fld', null, '°' + (s.tempUnit || 'F')),
+    h('input', { type: 'number', inputMode: 'decimal', step: '0.1', value: vS[0], onChange: function (e) { vS[1](e.target.value); } }),
+    vS[0].length > 3 && c === null ? h('div.err', null, 'Check that number and the unit (Settings).') : null,
+    mS[0] !== 'rectal' ? h('p.hint', null, 'Rectal is the most reliable reading under 3 months. Underarm can read low.') : null,
+    h(When, { value: wS[0], onChange: wS[1] }),
+    h('div.btnrow', null, h('button.btn.primary', {
+      disabled: c === null,
+      onClick: function () { act.logTemp(c, mS[0], wS[0]); if (isFever(c)) doneS[1](c); else props.close(); }
+    }, 'Log'))
+  );
+}
+
+function PastSleepPanel(props) {
+  var now = Date.now();
+  var aS = R.useState(isoToInput(toIso(new Date(now - 3600000)))), bS = R.useState(isoToInput(toIso(new Date(now))));
+  var a = inputToIso(aS[0]), b = inputToIso(bS[0]);
+  var ok = a && b && fromIso(b) > fromIso(a) && fromIso(b) <= Date.now() + 60000;
+  return h(Sheet, { title: 'Log a past sleep', onClose: props.close },
+    h('label.fld', null, 'Fell asleep'),
+    h('input', { type: 'datetime-local', value: aS[0], onChange: function (e) { aS[1](e.target.value); } }),
+    h('label.fld', null, 'Woke up'),
+    h('input', { type: 'datetime-local', value: bS[0], onChange: function (e) { bS[1](e.target.value); } }),
+    h('p.hint', null, ok ? fmtDur(fromIso(b) - fromIso(a)) : 'Waking must come after falling asleep, and not in the future.'),
+    h('div.btnrow', null, h('button.btn.primary', { disabled: !ok, onClick: function () { act.logPastSleep(a, b); props.close(); } }, 'Log'))
+  );
+}
+
+function PastNursePanel(props) {
+  var sS = R.useState(isoToInput(toIso(new Date(Date.now() - 1800000)))), lS = R.useState(''), rS = R.useState('');
+  var a = inputToIso(sS[0]), l = Number(lS[0]) || 0, r = Number(rS[0]) || 0;
+  var ok = a && l >= 0 && r >= 0 && l + r > 0 && fromIso(a) <= Date.now();
+  return h(Sheet, { title: 'Log past nursing', onClose: props.close },
+    h('label.fld', null, 'Started'),
+    h('input', { type: 'datetime-local', value: sS[0], onChange: function (e) { sS[1](e.target.value); } }),
+    h('div.two', null,
+      h('div', null, h('label.fld', null, 'Left, minutes'), h('input', { type: 'number', inputMode: 'numeric', value: lS[0], onChange: function (e) { lS[1](e.target.value); } })),
+      h('div', null, h('label.fld', null, 'Right, minutes'), h('input', { type: 'number', inputMode: 'numeric', value: rS[0], onChange: function (e) { rS[1](e.target.value); } }))),
+    h('div.btnrow', null, h('button.btn.primary', { disabled: !ok, onClick: function () { act.logPastNurse(a, 'left', l, r); props.close(); } }, 'Log'))
+  );
+}
+
+function TummyPanel(props) {
+  function logIt(m) { act.logTummy(m); props.close(); }
+  return h(Sheet, { title: 'Tummy time — how long?', onClose: props.close },
+    h('div.chips', null,
+      [1, 2, 3, 5, 10].map(function (m) {
+        return h('button.chip.grow', { key: m, onClick: function () { logIt(m); } }, m + 'm');
+      })
+    )
+  );
+}
+
+function NotePanel(props) {
+  var tS = R.useState('');
+  return h(Sheet, { title: 'Note', onClose: props.close },
+    h('textarea', { value: tS[0], autoFocus: true, onChange: function (e) { tS[1](e.target.value); } }),
+    h('div.btnrow', null,
+      h('button.btn.primary', {
+        onClick: function () {
+          if (!tS[0].trim()) return;
+          act.logNote(tS[0].trim());
+          props.close();
+        }
+      }, 'Save')
+    )
+  );
+}
+
+/* --- recent list + edit --- */
+
+function eventSummary(ev, settings, nowMs) {
+  var title = TYPES[ev.type] || ev.type, sub = ev.notes || '';
+  if (ev.type === 'feed_nurse') {
+    var dur = ev.endedAt
+      ? fmtDur(sumSegments(ev.segments, fromIso(ev.endedAt)) || (fromIso(ev.endedAt) - fromIso(ev.startedAt)))
+      : 'running';
+    title = 'Nursed · ' + dur;
+    sub = sidePath(ev.segments) || (ev.side === 'right' ? 'R' : 'L');
+    if (ev.notes) sub += ' · ' + ev.notes;
+  } else if (ev.type === 'feed_bottle') {
+    title = 'Bottle' + (ev.quantityMl ? ' · ' + fmtVol(ev.quantityMl, settings) : '');
+    sub = (ev.bottleContents || '') + (ev.notes ? ' · ' + ev.notes : '');
+  } else if (ev.type === 'pump') {
+    title = 'Pumped' + (ev.quantityMl ? ' · ' + fmtVol(ev.quantityMl, settings) : '');
+    sub = (ev.side || '') + (ev.notes ? ' · ' + ev.notes : '');
+  } else if (ev.type === 'med') {
+    title = ev.medName || title;
+    sub = [ev.medDose, ev.notes].filter(Boolean).join(' · ');
+  } else if (ev.type === 'temp') {
+    title = fmtTemp(ev.tempC, settings) + (isFever(ev.tempC) ? ' · fever' : '');
+  } else if (ev.type === 'diaper') {
+    title = 'Diaper · ' + (ev.diaperKind || '');
+  } else if (ev.type === 'sleep') {
+    title = ev.endedAt ? 'Slept · ' + fmtDur(fromIso(ev.endedAt) - fromIso(ev.startedAt)) : 'Sleeping…';
+  } else if (ev.type === 'tummy_time') {
+    title = 'Tummy time · ' + fmtDur((fromIso(ev.endedAt) || nowMs) - fromIso(ev.startedAt));
+  }
+  return { title: title, sub: sub };
+}
+
+function parentColor(slot, settings) {
+  if (slot === 'p1') return settings.parent1Color || '#7fb3ff';
+  if (slot === 'p2') return settings.parent2Color || '#ffb37f';
+  if (slot === 'care') return settings.caregiverColor || '#8fd0b0';
+  return 'var(--faint)';
+}
+
+function RecentList(props) {
+  var now = useNow(30000);
+  var settings = props.settings;
+  var list = Object.keys(props.events).map(function (id) { return props.events[id]; })
+    .filter(function (ev) {
+      var t = fromIso(ev.startedAt);
+      return !ev.deleted && (!props.from || (t >= props.from && t < props.to));
+    })
+    .sort(function (a, b) { return (fromIso(b.startedAt) || 0) - (fromIso(a.startedAt) || 0); })
+    .slice(0, props.from ? 200 : 20);
+  if (!list.length && props.from) return h('div.card.center.hint', null, 'Nothing logged in this period.');
+  if (!list.length) {
+    return h('div.card.center.hint', null, 'Nothing logged yet. The big buttons above are ready when you are.');
+  }
+  return h('div.card', { style: { padding: '4px 16px' } },
+    list.map(function (ev) {
+      var s = eventSummary(ev, settings, now);
+      return h('button.rowitem', {
+        key: ev.id,
+        disabled: props.who === 'care' && ev.loggedBy !== 'care' && !(!ev.endedAt && (ev.type === 'sleep' || ev.type === 'feed_nurse')),
+        onClick: function () { props.dispatch({ type: 'OPEN_PANEL', panel: { kind: 'edit', id: ev.id } }); }
+      },
+        h('span.pdot', { style: { background: parentColor(ev.loggedBy, settings) } }),
+        h('span.rowmain', null,
+          h('div.rowtitle', null, s.title),
+          s.sub ? h('div.rowsub', null, s.sub) : null
+        ),
+        h('span.when.num', null, fmtWhen(ev.startedAt, now))
+      );
+    })
+  );
+}
+
+function EditSheet(props) {
+  var ev = props.ev, settings = props.settings;
+  var init = {
+    startedAt: isoToInput(ev.startedAt),
+    endedAt: isoToInput(ev.endedAt),
+    quantity: ev.quantityMl === null ? '' :
+      ((settings.volumeUnit || 'ml') === 'oz'
+        ? String(mlToOz(ev.quantityMl))
+        : String(ev.quantityMl)),
+    side: ev.side, bottleContents: ev.bottleContents,
+    diaperKind: ev.diaperKind, notes: ev.notes, medName: ev.medName, medDose: ev.medDose,
+    left: String(Math.round(sideMs(ev.segments, 'left', Date.now()) / 60000)),
+    right: String(Math.round(sideMs(ev.segments, 'right', Date.now()) / 60000))
+  };
+  var fS = R.useState(init), initS = R.useState(init), errS = R.useState('');
+  init = initS[0]; // as opened; a background sync must not shift the comparison
+  var f = fS[0];
+  function set(k, v) { var n = Object.assign({}, f); n[k] = v; fS[1](n); }
+  var nurse = ev.type === 'feed_nurse', nurseDone = nurse && !!ev.endedAt;
+  var timed = ev.type === 'sleep' || ev.type === 'tummy_time';
+  var hasQty = ev.type === 'feed_bottle' || ev.type === 'pump';
+
+  function save() {
+    // Only send fields the user actually changed. Comparing against the initial
+    // *displayed* value matters for amounts: 120 ml shows as "4" oz, and
+    // re-deriving ml from "4" oz yields 118 — so an untouched field must not be
+    // treated as an edit just because of display rounding.
+    var fields = {};
+    if (f.notes !== init.notes) fields.notes = f.notes;
+    if (f.startedAt !== init.startedAt) {
+      var sIso = inputToIso(f.startedAt);
+      if (sIso) fields.startedAt = sIso;
+    }
+    if (timed && f.endedAt !== init.endedAt) {
+      fields.endedAt = f.endedAt ? inputToIso(f.endedAt) : '';
+    }
+    if (hasQty && f.quantity !== init.quantity) {
+      fields.quantityMl = f.quantity === '' ? '' : (volInputToMl(f.quantity, settings) || '');
+    }
+    if (ev.type === 'feed_bottle' && f.bottleContents !== init.bottleContents) fields.bottleContents = f.bottleContents;
+    if (ev.type === 'pump' && f.side !== init.side) fields.side = f.side;
+    if (ev.type === 'diaper' && f.diaperKind !== init.diaperKind) fields.diaperKind = f.diaperKind;
+    if (f.medName !== init.medName) fields.medName = f.medName;
+    if (f.medDose !== init.medDose) fields.medDose = f.medDose;
+
+    var start = fields.startedAt || ev.startedAt;
+    if (fromIso(start) > Date.now() + 60000) return errS[1]("The start can't be in the future.");
+    if (timed && f.endedAt && fromIso(fields.endedAt || ev.endedAt) < fromIso(start)) return errS[1]('It ends before it starts.');
+    // Point-in-time entries: start and end move together.
+    if (!timed && !nurse && fields.startedAt) fields.endedAt = fields.startedAt;
+    // Nursing time lives in the per-side segments, so corrections rebuild them.
+    if (nurseDone && (fields.startedAt || f.left !== init.left || f.right !== init.right)) {
+      var first = (ev.segments[0] || {}).side || ev.side;
+      var segs = buildSegments(start, first, Number(f.left) || 0, Number(f.right) || 0);
+      if (!segs.length) return errS[1]('Enter minutes for at least one side.');
+      fields.segmentsJson = JSON.stringify(segs);
+      fields.endedAt = lastSeg(segs).end;
+      fields.side = lastSeg(segs).side;
+    } else if (nurse && fields.startedAt && ev.segments.length) {
+      var moved = ev.segments.slice();
+      if (moved[0].end && fromIso(moved[0].end) < fromIso(start)) return errS[1]('That is after the first side ended.');
+      moved[0] = Object.assign({}, moved[0], { start: start });
+      fields.segmentsJson = JSON.stringify(moved);
+    }
+    act.saveEdit(ev, fields);
+  }
+  function segRow(field, opts) {
+    return h('div.seg', null, opts.map(function (opt) {
+      return h('button', {
+        key: opt[0], className: f[field] === opt[0] ? 'on' : '',
+        onClick: function () { set(field, opt[0]); }
+      }, opt[1]);
+    }));
+  }
+
+  return h(Sheet, { title: 'Edit · ' + (TYPES[ev.type] || ev.type), onClose: props.close },
+    h('label.fld', null, timed || nurse ? 'Started' : 'When'),
+    h('input', { type: 'datetime-local', value: f.startedAt, onChange: function (e) { set('startedAt', e.target.value); } }),
+    timed ? h(R.Fragment, null,
+      h('label.fld', null, 'Ended (blank = still running)'),
+      h('input', { type: 'datetime-local', value: f.endedAt, onChange: function (e) { set('endedAt', e.target.value); } })
+    ) : null,
+    nurseDone ? h('div.two', null, ['left', 'right'].map(function (k) {
+      return h('div', { key: k }, h('label.fld', null, k === 'left' ? 'Left, minutes' : 'Right, minutes'),
+        h('input', { type: 'number', inputMode: 'numeric', value: f[k], onChange: function (e) { set(k, e.target.value); } }));
+    })) : null,
+    nurse && !nurseDone ? h('p.hint', null, 'Still running. Tap Done first to correct the minutes.') : null,
+    ev.type === 'med' ? h(R.Fragment, null,
+      h('label.fld', null, 'What'),
+      h('input', { value: f.medName, onChange: function (e) { set('medName', e.target.value); } }),
+      h('label.fld', null, 'Dose given'),
+      h('input', { value: f.medDose, onChange: function (e) { set('medDose', e.target.value); } })
+    ) : null,
+    ev.type === 'temp' ? h('p.hint', null, fmtTemp(ev.tempC, settings) + '. To correct a reading, delete this and log it again.') : null,
+    hasQty ? h(R.Fragment, null,
+      h('label.fld', null, 'Amount (' + (settings.volumeUnit || 'ml') + ')'),
+      h('input', { type: 'number', inputMode: 'decimal', value: f.quantity, onChange: function (e) { set('quantity', e.target.value); } })
+    ) : null,
+    ev.type === 'feed_bottle' ? h(R.Fragment, null,
+      h('label.fld', null, 'Contents'),
+      segRow('bottleContents', [['breastmilk', 'Breast milk'], ['formula', 'Formula'], ['mixed', 'Mixed']])
+    ) : null,
+    ev.type === 'pump' ? h(R.Fragment, null,
+      h('label.fld', null, 'Side'),
+      segRow('side', [['left', 'Left'], ['right', 'Right'], ['both', 'Both']])
+    ) : null,
+    ev.type === 'diaper' ? h(R.Fragment, null,
+      h('label.fld', null, 'Kind'),
+      segRow('diaperKind', [['wet', 'Wet'], ['dirty', 'Dirty'], ['mixed', 'Mixed']])
+    ) : null,
+    h('label.fld', null, 'Notes'),
+    h('input', { value: f.notes, onChange: function (e) { set('notes', e.target.value); } }),
+    errS[0] ? h('div.err', null, errS[0]) : null,
+    h('div.btnrow', null,
+      h('button.btn.danger', {
+        onClick: function () { act.softDelete(ev, TYPES[ev.type] || 'Entry'); }
+      }, 'Delete'),
+      h('button.btn.primary', { onClick: save }, 'Save')
+    )
+  );
+}
+
+/* --- today dashboard --- */
+
+function Timeline(props) {
+  var t = props.stats, H = 74, kids = [];
+  var x = function (min) { return (0.8 + 98.4 * min / 1440).toFixed(2) + '%'; };
+  for (var q = 0; q <= 8; q++) {
+    kids.push(h('line', { key: 'g' + q, x1: x(q * 180), x2: x(q * 180), y1: 4, y2: H - 4, stroke: 'var(--border)', strokeWidth: 1 }));
+  }
+  t.sleepBlocks.forEach(function (b, i) {
+    kids.push(h('rect', { key: 's' + i, x: x(b.from), y: 28, width: Math.max(0.6, 98.4 * (b.to - b.from) / 1440) + '%', height: 20, rx: 3, fill: 'var(--sleep)' }));
+  });
+  t.feedTicks.forEach(function (f, i) {
+    kids.push(f.kind === 'bottle'
+      ? h('circle', { key: 'f' + i, cx: x(f.min), cy: 14, r: 4.5, fill: 'var(--feed)' })
+      : h('line', { key: 'f' + i, x1: x(f.min), x2: x(f.min), y1: 7, y2: 21, stroke: 'var(--feed)', strokeWidth: 4, strokeLinecap: 'round' }));
+  });
+  t.diaperTicks.forEach(function (m, i) {
+    kids.push(h('circle', { key: 'd' + i, cx: x(m), cy: 61, r: 4, fill: 'var(--diaper)' }));
+  });
+  return h('div.timeline-wrap', null,
+    h('svg.timeline-svg', { role: 'img', 'aria-label': 'Feeds, sleep and diapers over the period' }, kids),
+    h('div.timeline-hours.num', null, [0, 0.25, 0.5, 0.75, 1].map(function (p, i) {
+      var d = new Date(props.start + p * props.span), hr = d.getHours();
+      return h('span', { key: i }, p === 1 && props.rolling ? 'now' : ((hr + 11) % 12 + 1) + (hr < 12 ? 'a' : 'p'));
+    }))
+  );
+}
+
+function GuideCards(props) {
+  var settings = props.settings;
+  var ages = computeAges(settings.dateOfBirth, settings.dueDate, new Date());
+  if (!ages || ages.chrono < 0) return null;
+  var cards = props.guide
+    .filter(function (g) {
+      return g.ageStartDays <= ages.matchAge && ages.matchAge <= g.ageEndDays &&
+        props.dismissed.indexOf(g.key) < 0;
+    })
+    .sort(function (a, b) { return (a.priority - b.priority) || (b.ageStartDays - a.ageStartDays); })
+    .slice(0, 2);
+  if (!cards.length) return null;
+  return h(R.Fragment, null, cards.map(function (g) {
+    return h('div.card.guide-card', { key: g.key },
+      h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' } },
+        h('strong', null, g.title),
+        h('button.linkish', {
+          onClick: function () { props.dispatch({ type: 'DISMISS_GUIDE', key: g.key }); }
+        }, 'Dismiss')
+      ),
+      h('div.guide-body', { dangerouslySetInnerHTML: { __html: mdToHtml(g.bodyMarkdown) } }),
+      g.sourceSection ? h('div.hint', null, g.sourceSection) : null
+    );
+  }));
+}
+
+function TodayScreen(props) {
+  var now = useNow(30000);
+  var settings = props.settings;
+  var backS = R.useState(0), back = backS[0]; // 0 = rolling 24h, n = n calendar days ago
+  var d0 = new Date(now), start, end;
+  if (!back) { end = now; start = now - DAY_MS; }
+  else {
+    start = new Date(d0.getFullYear(), d0.getMonth(), d0.getDate() - back).getTime();
+    end = new Date(d0.getFullYear(), d0.getMonth(), d0.getDate() - back + 1).getTime();
+  }
+  var label = !back ? 'Last 24 hours' : back === 1 ? 'Yesterday'
+    : new Date(start).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+  var list = Object.keys(props.events).map(function (id) { return props.events[id]; });
+  var t = computeToday(list, now, start, end, end - start);
+  var ages = computeAges(settings.dateOfBirth, settings.dueDate, new Date(now));
+
+  function stat(v, u, sub) {
+    return h('div.stat', null,
+      h('div', null, h('span.v.num', null, v), u ? h('span.u', null, ' ' + u) : null),
+      sub ? h('div.hint', null, sub) : null
+    );
+  }
+  var name = settings.babyName || 'Baby';
+  var ageLine = ages ? ('Day ' + ages.chrono +
+    (ages.usingCorrected ? ' · corrected ' + ages.corrected : '')) : null;
+
+  return h(R.Fragment, null,
+    h('div.screen-title', null, name),
+    ageLine ? h('div.hint', { style: { margin: '-6px 2px 10px' } }, ageLine) : null,
+    back ? null : h(GuideCards, { settings: settings, guide: props.guide, dismissed: props.dismissed, dispatch: props.dispatch }),
+    h('div.daynav', null,
+      h('button', { 'aria-label': 'Earlier', disabled: back >= CACHE_DAYS - 1, onClick: function () { backS[1](back + 1); } }, '‹'),
+      h('strong', null, label),
+      h('button', { 'aria-label': 'Later', disabled: !back, onClick: function () { backS[1](back - 1); } }, '›')),
+    h('div.stats', null,
+      stat(t.feeds, 'feeds', t.bottleMl ? fmtVol(t.bottleMl, settings) + ' by bottle' : 'nursing + bottle'),
+      stat(fmtDur(t.nurseL + t.nurseR), '', 'nursing · L ' + Math.round(t.nurseL / 60000) + 'm · R ' + Math.round(t.nurseR / 60000) + 'm'),
+      stat(t.diapers.total, 'diapers', t.diapers.wet + ' wet · ' + t.diapers.dirty + ' dirty · ' + t.diapers.mixed + ' mixed'),
+      stat(fmtDur(t.sleepMs), 'sleep', 'longest ' + fmtDur(t.longestMs))
+    ),
+    h('div.card', null,
+      h('span.cap', null, 'Timeline'),
+      h(Timeline, { stats: t, start: start, span: end - start, rolling: !back })
+    ),
+    h('p.hint', { style: { margin: '4px 4px' } },
+      'Top: nursing bars and bottle dots. Middle: sleep. Bottom: diapers.'),
+    h('div.screen-title', null, 'Entries'),
+    h(RecentList, { events: props.events, settings: settings, dispatch: props.dispatch, who: props.who, from: start, to: end + (back ? 0 : 1) })
+  );
+}
+
+/* --- settings + importer --- */
+
+function DeviceCard(props) {
+  return h('div.card', null,
+    h('span.cap', null, 'This phone'),
+    h('p', { style: { margin: '6px 0' } }, 'Logging as ' + whoName(props.parent, props.settings) + '.'),
+    h('p.hint', null, 'Storage check: opened ' + PROBE.opens + (PROBE.opens === 1 ? ' time' : ' times') + ' since ' + fmtWhen(PROBE.since, Date.now()) +
+      '. If this resets after you fully close the app, the phone is clearing it.'),
+    h('p.hint', { style: { marginTop: '8px' } }, props.queueLen ? props.queueLen + ' not saved to the Sheet yet.' : 'Everything is saved to the Sheet.'));
+}
+
+function SettingsScreen(props) {
+  var settings = props.settings;
+  var fS = R.useState(null);
+  var f = fS[0] || {
+    babyName: settings.babyName || '', dateOfBirth: settings.dateOfBirth || '',
+    dueDate: settings.dueDate || '', volumeUnit: settings.volumeUnit || 'ml',
+    tempUnit: settings.tempUnit || 'F',
+    caregiverName: settings.caregiverName || 'Caregiver', caregiverColor: settings.caregiverColor || '#8fd0b0',
+    parent1Name: settings.parent1Name || 'Parent 1', parent1Color: settings.parent1Color || '#7fb3ff',
+    parent2Name: settings.parent2Name || 'Parent 2', parent2Color: settings.parent2Color || '#ffb37f',
+    nightStart: settings.nightStart || '21:00', nightEnd: settings.nightEnd || '07:00',
+    theme: settings.theme || 'auto'
+  };
+  function set(k, v) { var n = Object.assign({}, f); n[k] = v; fS[1](n); }
+  function input(label, key, type) {
+    return h(R.Fragment, null,
+      h('label.fld', null, label),
+      h('input', { type: type || 'text', value: f[key], onChange: function (e) { set(key, e.target.value); } })
+    );
+  }
+  function seg(label, key, opts) {
+    return h(R.Fragment, null,
+      h('label.fld', null, label),
+      h('div.seg', null, opts.map(function (o) {
+        return h('button', {
+          key: o, className: f[key] === o ? 'on' : '',
+          onClick: function () { set(key, o); }
+        }, o);
+      }))
+    );
+  }
+  var exportBase = EXEC_URL + '?action=export&token=' + encodeURIComponent(props.token);
+
+  return h(R.Fragment, null,
+    h('div.screen-title', null, 'Settings'),
+    h('div.card', null,
+      h('span.cap', null, 'Baby'),
+      input('Name', 'babyName'),
+      input('Date of birth', 'dateOfBirth', 'date'),
+      input('Due date (corrected age)', 'dueDate', 'date')
+    ),
+    h('div.card', null,
+      h('span.cap', null, 'Units & night mode'),
+      seg('Volumes', 'volumeUnit', ['ml', 'oz']),
+      seg('Temperature', 'tempUnit', ['F', 'C']),
+      input('Night mode from', 'nightStart', 'time'),
+      input('until', 'nightEnd', 'time'),
+      seg('Theme', 'theme', ['auto', 'dark', 'light'])
+    ),
+    h('div.card', null,
+      h('span.cap', null, 'People'),
+      input('Parent 1 name', 'parent1Name'),
+      input('Parent 1 color', 'parent1Color', 'color'),
+      input('Parent 2 name', 'parent2Name'),
+      input('Parent 2 color', 'parent2Color', 'color'),
+      input('Caregiver name', 'caregiverName'),
+      input('Caregiver color', 'caregiverColor', 'color'),
+      h('p.hint', null, 'Personal links, and turning off the caregiver link, are in the Nightwatch menu in the Sheet.')
+    ),
+    h('div.btnrow', null,
+      h('button.btn.primary', {
+        onClick: function () { act.saveSettings(f); fS[1](null); }
+      }, 'Save settings')
+    ),
+    h('hr.divider'),
+    h(DeviceCard, props),
+    h('div.card', null,
+      h('span.cap', null, 'Guide content'),
+      h('p.hint', null, 'Load age-ranged sections from your own child-rearing guide. They surface on the Today screen at the right age.'),
+      h('button.linkish', {
+        onClick: function () { props.dispatch({ type: 'OPEN_PANEL', panel: { kind: 'import' } }); }
+      }, 'Import guide sections →')
+    ),
+    h('div.card', null,
+      h('span.cap', null, 'Data'),
+      h('p.hint', null, 'Everything lives in your Google Sheet. Full exports:'),
+      h('div.btnrow', { style: { marginTop: '8px' } },
+        h('button.btn', { onClick: function () { window.open(exportBase + '&format=json'); } }, 'JSON'),
+        h('button.btn', { onClick: function () { window.open(exportBase + '&format=csv&tab=events'); } }, 'Events CSV'),
+        h('button.btn', { onClick: function () { window.open(exportBase + '&format=csv&tab=growth'); } }, 'Growth CSV')
+      ),
+      null
+    )
+  );
+}
+
+function ImportSheet(props) {
+  var tS = R.useState('');
+  var repS = R.useState(true);
+  var prevS = R.useState(null);
+  var parsed = prevS[0];
+  return h(Sheet, { title: 'Import guide sections', onClose: props.close },
+    h('p.hint', null, 'One header line per section, body underneath:'),
+    h('pre.mono.hint', { style: { whiteSpace: 'pre-wrap', margin: '6px 0' } },
+      '@@ 0-13 | 1 | Feeding in weeks one and two | Guide §2.3\n' +
+      'Newborns typically feed 8–12 times a day…'),
+    h('p.hint', null, 'Fields: age range in days | priority (1 = highest) | title | source (optional).'),
+    h('textarea', {
+      value: tS[0], style: { minHeight: '160px' },
+      placeholder: 'Paste annotated markdown…',
+      onChange: function (e) { tS[1](e.target.value); prevS[1](null); }
+    }),
+    h('label.fld', null,
+      h('input', {
+        type: 'checkbox', checked: repS[0], style: { width: 'auto', minHeight: '0', marginRight: '8px' },
+        onChange: function (e) { repS[1](e.target.checked); }
+      }),
+      'Replace all existing guide content'
+    ),
+    parsed ? h('div', { style: { margin: '8px 0' } },
+      h('div', null, parsed.rows.length + ' section(s) ready.'),
+      parsed.errors.map(function (er, i) { return h('div.err', { key: i }, er); })
+    ) : null,
+    h('div.btnrow', null,
+      h('button.btn', { onClick: function () { prevS[1](parseGuide(tS[0])); } }, 'Preview'),
+      h('button.btn.primary', {
+        disabled: !parsed || !parsed.rows.length,
+        onClick: function () { if (parsed && parsed.rows.length) act.importGuide(parsed.rows, repS[0]); }
+      }, 'Import')
+    )
+  );
+}
+
+/* --- nav + app --- */
+
+function Nav(props) {
+  var items = [['log', 'plus', 'Log'], ['today', 'bars', '24 hours'], ['settings', 'dial', 'Settings']];
+  return h('nav.nav', null, items.map(function (it) {
+    return h('button', {
+      key: it[0], className: props.tab === it[0] ? 'on' : '',
+      onClick: function () { props.dispatch({ type: 'SET_TAB', tab: it[0] }); }
+    }, Icon(it[1], { size: 20 }), it[2]);
+  }));
+}
+
+/** Does this phone keep storage between launches? Shown in Settings. */
+var PROBE = (function () {
+  var p = LS.getJSON('nw_probe', null) || { since: toIso(new Date()), opens: 0 };
+  p.opens++;
+  LS.setJSON('nw_probe', p);
+  return p;
+})();
+
+function App() {
+  var pair = R.useReducer(reducer, initialState);
+  var state = pair[0], dispatch = pair[1];
+  var stateRef = R.useRef(state);
+  stateRef.current = state;
+  var minute = useNow(60000);
+
+  R.useEffect(function () {
+    var getState = function () { return stateRef.current; };
+    engine.attach(dispatch, getState);
+    act.attach(dispatch, getState);
+    dispatch({
+      type: 'INIT',
+      token: BOOT.key || LS.get('nw_token', ''),
+      parent: BOOT.who || LS.get('nw_parent', ''),
+      cache: BOOT.snapshot
+        ? { events: BOOT.snapshot.events, settings: BOOT.snapshot.settings, guide: BOOT.snapshot.guide, rev: BOOT.rev }
+        : LS.getJSON('nw_cache', null) || {},
+      queue: LS.getJSON('nw_queue', []),
+      dismissed: LS.getJSON('nw_dismissed', []),
+      setupDone: LS.get('nw_setupDone', '') === '1'
+    });
+    if (BOOT.key) { LS.set('nw_token', BOOT.key); LS.set('nw_parent', BOOT.who); }
+    engine.flushSoon(80);
+
+    var onVis = function () { if (document.visibilityState === 'visible') engine.flushSoon(0); };
+    var onOnline = function () { dispatch({ type: 'SET_ONLINE', online: true }); engine.flushSoon(0); };
+    var onOffline = function () { dispatch({ type: 'SET_ONLINE', online: false }); };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('focus', onVis);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    var iv = setInterval(function () {
+      if (document.visibilityState === 'visible') engine.flushSoon(0);
+    }, 45000);
+    return function () {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('focus', onVis);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      clearInterval(iv);
+    };
+  }, []);
+
+  /* persist caches */
+  R.useEffect(function () {
+    if (state.phase !== 'main') return;
+    var cutoff = Date.now() - CACHE_DAYS * DAY_MS;
+    var events = Object.keys(state.events).map(function (id) { return serializeEvent(state.events[id]); })
+      .filter(function (ev) { return !ev.endedAt || (fromIso(ev.startedAt) || 0) >= cutoff; })
+      .slice(0, 2000);
+    LS.setJSON('nw_cache', { events: events, settings: state.settings, guide: state.guide, rev: state.rev });
+  }, [state.events, state.settings, state.guide, state.rev, state.phase]);
+  R.useEffect(function () { if (state.phase !== 'boot') LS.setJSON('nw_queue', state.queue); }, [state.queue, state.phase]);
+  R.useEffect(function () { if (state.phase !== 'boot') LS.setJSON('nw_dismissed', state.dismissed); }, [state.dismissed, state.phase]);
+
+  /* theme */
+  R.useEffect(function () {
+    var dark = computeThemeDark(state.settings, new Date());
+    document.documentElement.className = dark ? 'dark' : 'light';
+    LS.setJSON('nw_theme_cache', {
+      theme: state.settings.theme || 'auto',
+      nightStart: state.settings.nightStart || '21:00',
+      nightEnd: state.settings.nightEnd || '07:00'
+    });
+  }, [state.settings, minute]);
+
+  if (state.phase === 'boot') return null;
+  if (state.phase === 'token') return h(LinkGate, { dispatch: dispatch, revoked: !!state.badToken });
+
+  var care = state.parent === 'care';
+  var openNurse = act.openOfType('feed_nurse');
+  var openSleep = act.openOfType('sleep');
+  var needSetup = !care && !state.setupDone && !state.settings.dateOfBirth;
+  var close = function () { dispatch({ type: 'CLOSE_PANEL' }); };
+  var panel = state.panel;
+  var panelEl = null;
+  if (panel) {
+    if (panel.kind === 'bottle') panelEl = h(BottlePanel, { settings: state.settings, close: close });
+    else if (panel.kind === 'nurse') panelEl = h(NursePanel, { events: state.events, close: close });
+    else if (panel.kind === 'diaper') panelEl = h(DiaperPanel, { close: close });
+    else if (panel.kind === 'pump') panelEl = h(PumpPanel, { settings: state.settings, close: close });
+    else if (panel.kind === 'med') panelEl = h(MedPanel, { events: state.events, settings: state.settings, close: close });
+    else if (panel.kind === 'temp') panelEl = h(TempPanel, { settings: state.settings, close: close });
+    else if (panel.kind === 'vitd') panelEl = h(VitDPanel, { events: state.events, settings: state.settings, close: close });
+    else if (panel.kind === 'pastsleep') panelEl = h(PastSleepPanel, { close: close });
+    else if (panel.kind === 'pastnurse') panelEl = h(PastNursePanel, { close: close });
+    else if (panel.kind === 'tummy') panelEl = h(TummyPanel, { close: close });
+    else if (panel.kind === 'note') panelEl = h(NotePanel, { close: close });
+    else if (panel.kind === 'import') panelEl = h(ImportSheet, { close: close });
+    else if (panel.kind === 'edit') {
+      var ev = state.events[panel.id];
+      panelEl = ev ? h(EditSheet, { ev: ev, settings: state.settings, close: close }) : null;
+    }
+  }
+
+  return h(R.Fragment, null,
+    h(SyncDot, { online: state.online, syncing: state.syncing }),
+    h('div.shell', null,
+      state.queue.length && (!state.online || state.held) ? h('div.unsaved', { role: 'status' },
+        state.queue.length + (state.queue.length === 1 ? ' entry is' : ' entries are') + ' only on this phone. Keep Nightwatch open until this clears.') : null,
+      state.tab === 'log' ? h(R.Fragment, null,
+        h(StatusStrip, { events: state.events, settings: state.settings }),
+        openNurse ? h(NurseCard, { ev: openNurse }) : null,
+        openSleep ? h(SleepCard, { ev: openSleep }) : null,
+        h(QuickGrid, { events: state.events, settings: state.settings, dispatch: dispatch }),
+        h('div.screen-title', null, 'Recent'),
+        h(RecentList, { events: state.events, settings: state.settings, dispatch: dispatch, who: state.parent })
+      ) : null,
+      state.tab === 'today' ? h(TodayScreen, {
+        events: state.events, settings: state.settings, guide: state.guide,
+        dismissed: state.dismissed, dispatch: dispatch, who: state.parent
+      }) : null,
+      state.tab === 'settings' && care ? h(R.Fragment, null, h('div.screen-title', null, 'Settings'),
+        h(DeviceCard, { parent: state.parent, settings: state.settings, queueLen: state.queue.length })) : null,
+      state.tab === 'settings' && !care ? h(SettingsScreen, {
+        settings: state.settings, parent: state.parent, token: state.token,
+        online: state.online, queueLen: state.queue.length, dispatch: dispatch
+      }) : null
+    ),
+    panelEl,
+    needSetup && !panel ? h(SetupSheet, { settings: state.settings, dispatch: dispatch }) : null,
+    h(Snackbar, { snack: state.snack, dispatch: dispatch }),
+    h(Nav, { tab: state.tab, dispatch: dispatch })
+  );
+}
+
+/* ================================ mount ================================ */
+
+if (typeof document !== 'undefined' && R) {
+  var rootEl = document.getElementById('root');
+  if (rootEl && typeof ReactDOM !== 'undefined') {
+    if (ReactDOM.createRoot) ReactDOM.createRoot(rootEl).render(R.createElement(App));
+    else ReactDOM.render(R.createElement(App), rootEl);
+  }
+}
+
+/* test hooks */
+if (typeof window !== 'undefined') {
+  window.NW = {
+    util: {
+      toIso: toIso, fromIso: fromIso, fmtAgo: fmtAgo, fmtDur: fmtDur,
+      fmtTimer: fmtTimer, fmtVol: fmtVol, volInputToMl: volInputToMl,
+      computeAges: computeAges, inNightWindow: inNightWindow,
+      computeThemeDark: computeThemeDark, isoToInput: isoToInput, inputToIso: inputToIso
+    },
+    parseGuide: parseGuide, mdToHtml: mdToHtml,
+    normalizeEvent: normalizeEvent, serializeEvent: serializeEvent,
+    mergePatch: mergePatch, applyOpsPure: applyOpsPure,
+    sumSegments: sumSegments, closeOpenSeg: closeOpenSeg, sidePath: sidePath,
+    buildSegments: buildSegments, volPresets: volPresets, tempInputToC: tempInputToC,
+    isFever: isFever, computeToday: computeToday, reducer: reducer, initialState: initialState
+  };
+}
+
+})();
+</script>

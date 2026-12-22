@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <script>
+    // Pre-boot theme guard: decide dark/light BEFORE first paint so a 3 a.m.
+    // open never flashes white. Uses the last-known settings cached on-device;
+    // with no cache, falls back to "dark between 21:00 and 07:00".
+    (function () {
+      var dark = true;
+      try {
+        var cached = localStorage.getItem('nw_theme_cache');
+        var hour = new Date().getHours();
+        if (cached) {
+          var c = JSON.parse(cached);
+          if (c.theme === 'dark') dark = true;
+          else if (c.theme === 'light') dark = false;
+          else dark = inNight(hour, c.nightStart || '21:00', c.nightEnd || '07:00');
+        } else {
+          dark = (hour >= 21 || hour < 7);
+        }
+      } catch (e) { /* default dark is the safe failure at night */ }
+      document.documentElement.className = dark ? 'dark' : 'light';
+      function inNight(hour, start, end) {
+        var s = parseInt(start, 10), e = parseInt(end, 10);
+        if (isNaN(s) || isNaN(e)) return false;
+        return s <= e ? (hour >= s && hour < e) : (hour >= s || hour < e);
+      }
+    })();
+  </script>
+  <?!= include('Styles'); ?>
+</head>
+<body>
+  <div id="root">
+    <div class="boot-splash">
+      <div class="boot-moon"></div>
+      <div class="boot-word">Nightwatch</div>
+    </div>
+  </div>
+
+  <script>
+    window.NW_BOOT = <?!= boot ?>;
+  </script>
+
+  <!--
+    React 18 UMD builds, loaded from cdnjs (code only; no data leaves the device).
+    For a strictly zero-third-party deployment, download these two files, paste
+    each into a new Apps Script HTML file named VendorReact / VendorReactDom
+    (wrapped in <script> tags), and swap these two tags for:
+      < ?!= include('VendorReact'); ? >
+      < ?!= include('VendorReactDom'); ? >
+    (remove the spaces inside the scriptlet delimiters). See README §8.
+  -->
+  <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js"></script>
+  <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js"></script>
+
+  <?!= include('App'); ?>
+</body>
+</html>

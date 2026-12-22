@@ -1,0 +1,10 @@
+{
+  "name": "nightwatch",
+  "private": true,
+  "scripts": {
+    "test": "node test/logic.test.js",
+    "e2e:build": "esbuild test/e2e/entry.js --bundle --minify --define:process.env.NODE_ENV='\"production\"' --outfile=test/e2e/react.js",
+    "e2e": "npm run e2e:build && node test/e2e/e2e.test.js"
+  },
+  "devDependencies": { "esbuild": "*", "playwright": "*", "react": "^19", "react-dom": "^19" }
+}
